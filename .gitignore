@@ -1,0 +1,18 @@
+# Model weights (downloaded by start.sh)
+weights/
+
+# Build output
+qwen4
+test_suite
+*.o
+
+# Local dashboard data
+dashboard/benchmarks.json
+
+# Release artifacts and drafts (publish archives via GitHub Releases)
+dist/
+
+# Python / macOS
+__pycache__/
+*.pyc
+.DS_Store

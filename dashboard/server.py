@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency HTTP + SSE server for the Qwen4-35B-A3B Bare-Metal Dashboard & Chat UI.
+Keeps a single warm ./qwen4 --serve process alive in RAM and streams per-token telemetry.
+"""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DASH_DIR = os.path.dirname(os.path.abspath(__file__))
+BENCH_FILE = os.path.join(DASH_DIR, "benchmarks.json")
+
+
+def detect_hardware():
+    def sysctl_val(key, default=""):
+        try:
+            out = subprocess.check_output(["sysctl", "-n", key], stderr=subprocess.DEVNULL).decode().strip()
+            return out
+        except Exception:
+            return default
+
+    mem_bytes = int(sysctl_val("hw.memsize", "17179869184") or "17179869184")
+    return {
+        "chip": sysctl_val("machdep.cpu.brand_string", "Apple Silicon"),
+        "p_cores": int(sysctl_val("hw.perflevel0.physicalcpu", "4") or "4"),
+        "e_cores": int(sysctl_val("hw.perflevel1.physicalcpu", "4") or "4"),
+        "ram_gb": round(mem_bytes / (1024 ** 3), 1),
+        "cacheline": int(sysctl_val("hw.cachelinesize", "128") or "128"),
+        "dotprod": sysctl_val("hw.optional.arm.FEAT_DotProd", "1") == "1",
+        "i8mm": sysctl_val("hw.optional.arm.FEAT_I8MM", "1") == "1",
+    }
+
+
+class Qwen4Engine:
+    def __init__(self, binary, model_path, engram_path, ctx=4096, threads=4, engine_tag="v1.1.0", pin_non_experts=False, pin_experts_gb=0.0, expert_prefetch=True):
+        self.binary = binary
+        self.model_path = model_path
+        self.engram_path = engram_path
+        self.ctx = ctx
+        self.threads = threads
+        self.engine_tag = engine_tag
+        self.pin_non_experts = bool(pin_non_experts)
+        self.pin_experts_gb = float(pin_experts_gb)
+        self.expert_prefetch = bool(expert_prefetch)
+        self.lock = threading.Lock()
+        self.proc = None
+        self.ready_info = {}
+        self.busy = False
+        self.ctx_used = 0
+        self.last_rss = 0.0
+        self.start()
+
+    def start(self):
+        cmd = [
+            self.binary,
+            "--model", self.model_path,
+            "--engram", self.engram_path,
+            "--ctx", str(self.ctx),
+            "-t", str(self.threads),
+            "--serve",
+        ]
+        if self.pin_non_experts:
+            cmd.append("--pin-non-experts")
+        if self.pin_experts_gb > 0.0:
+            cmd.extend(["--pin-experts-gb", f"{self.pin_experts_gb:.2f}"])
+        if not self.expert_prefetch:
+            cmd.append("--no-expert-prefetch")
+        print(f"[server] Starting engine: {' '.join(cmd)}", flush=True)
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            bufsize=0,
+        )
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("qwen4 --serve exited before ready")
+        info = json.loads(line.decode("utf-8"))
+        if info.get("type") != "ready":
+            raise RuntimeError(f"Unexpected startup event: {info}")
+        self.ready_info = info
+        self.ctx_used = 0
+        self.last_rss = float(info.get("rss_gib", 0.0))
+        print(f"[server] Engine ready! load={info['load_ms']:.0f}ms pin={self.pin_non_experts} exp_pin={self.pin_experts_gb:.1f}G RSS={self.last_rss:.2f} GiB", flush=True)
+
+    def reconfigure(self, pin_non_experts=None, pin_experts_gb=None, engine_tag=None):
+        with self.lock:
+            if self.busy:
+                return False, "Engine is currently generating"
+            if pin_non_experts is not None:
+                self.pin_non_experts = bool(pin_non_experts)
+            if pin_experts_gb is not None:
+                self.pin_experts_gb = max(0.0, float(pin_experts_gb))
+            if engine_tag is not None:
+                self.engine_tag = str(engine_tag)
+            self.close()
+            self.start()
+            return True, self.ready_info
+
+    def ensure_alive(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self.start()
+
+    def reset(self):
+        with self.lock:
+            self.ensure_alive()
+            self.proc.stdin.write(b"RESET\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+            data = json.loads(line.decode("utf-8")) if line else {"type": "reset_ok"}
+            self.ctx_used = 0
+            self.last_rss = float(data.get("rss_gib", self.last_rss))
+            return data
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None and self.busy:
+            try:
+                self.proc.send_signal(signal.SIGUSR1)
+                return True
+            except Exception:
+                return False
+        return False
+
+    def stream_generate(self, prompt, max_tokens=512, temp=0.6, top_k=20, top_p=0.95, seed=42, no_think=True, raw=False, reset_before=False):
+        with self.lock:
+            self.ensure_alive()
+            self.busy = True
+            try:
+                if reset_before:
+                    self.proc.stdin.write(b"RESET\n")
+                    self.proc.stdin.flush()
+                    rline = self.proc.stdout.readline()
+                    if rline:
+                        rdata = json.loads(rline.decode("utf-8"))
+                        self.ctx_used = 0
+                        self.last_rss = float(rdata.get("rss_gib", self.last_rss))
+
+                pb = prompt.encode("utf-8")
+                header = f"GEN {int(max_tokens)} {float(temp):.4f} {int(top_k)} {float(top_p):.4f} {int(seed)} {1 if no_think else 0} {1 if raw else 0} {len(pb)}\n".encode("utf-8")
+                self.proc.stdin.write(header)
+                self.proc.stdin.write(pb)
+                self.proc.stdin.flush()
+
+                while True:
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        yield {"type": "error", "message": "Engine process terminated unexpectedly"}
+                        break
+                    ev = json.loads(line.decode("utf-8"))
+                    if "rss_gib" in ev:
+                        self.last_rss = float(ev["rss_gib"])
+                    if "ctx_used" in ev:
+                        self.ctx_used = int(ev["ctx_used"])
+                    yield ev
+                    if ev.get("type") in ("done", "error"):
+                        break
+            finally:
+                self.busy = False
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.write(b"QUIT\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=3)
+            except Exception:
+                self.proc.kill()
+
+
+def load_benchmarks():
+    if not os.path.exists(BENCH_FILE):
+        return []
+    try:
+        with open(BENCH_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def save_benchmarks(items):
+    tmp = BENCH_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, BENCH_FILE)
+
+
+ENGINE = None
+HARDWARE = {}
+BENCH_LOCK = threading.Lock()
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        # Quiet logging except errors
+        if args and str(args[1]).startswith(("4", "5")):
+            super().log_message(fmt, *args)
+
+    def send_json(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json_body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            index_path = os.path.join(DASH_DIR, "index.html")
+            with open(index_path, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if parsed.path == "/api/info":
+            self.send_json({
+                "hardware": HARDWARE,
+                "engine": {
+                    **ENGINE.ready_info,
+                    "tag": ENGINE.engine_tag,
+                    "pin_experts_gb": ENGINE.pin_experts_gb,
+                    "busy": ENGINE.busy,
+                    "ctx_used": ENGINE.ctx_used,
+                    "rss_gib": ENGINE.last_rss,
+                    "trunk_gib": round(os.path.getsize(ENGINE.model_path) / (1024 ** 3), 2) if os.path.exists(ENGINE.model_path) else 10.6,
+                    "engram_gib": round(os.path.getsize(ENGINE.engram_path) / (1024 ** 3), 2) if os.path.exists(ENGINE.engram_path) else 10.73,
+                },
+            })
+            return
+
+        if parsed.path == "/api/benchmarks":
+            with BENCH_LOCK:
+                self.send_json({"benchmarks": load_benchmarks()})
+            return
+
+        self.send_json({"error": "Not found"}, status=404)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/reset":
+            res = ENGINE.reset()
+            self.send_json(res)
+            return
+
+        if parsed.path == "/api/stop":
+            stopped = ENGINE.stop()
+            self.send_json({"stopped": stopped})
+            return
+
+        if parsed.path == "/api/engine/reconfigure":
+            req = self.read_json_body()
+            pin = req.get("pin_non_experts", ENGINE.pin_non_experts)
+            exp_gb = req.get("pin_experts_gb", ENGINE.pin_experts_gb)
+            tag = req.get("tag")
+            ok, res = ENGINE.reconfigure(pin_non_experts=pin, pin_experts_gb=exp_gb, engine_tag=tag)
+            if not ok:
+                self.send_json({"error": res}, status=409)
+                return
+            self.send_json({"ok": True, "engine": {**res, "tag": ENGINE.engine_tag, "pin_experts_gb": ENGINE.pin_experts_gb}})
+            return
+
+        if parsed.path == "/api/benchmarks/save":
+            payload = self.read_json_body()
+            entry = {
+                "id": str(uuid.uuid4())[:8],
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "label": payload.get("label") or ENGINE.engine_tag,
+                "engine_tag": ENGINE.engine_tag,
+                "preset_id": payload.get("preset_id", "custom"),
+                "prompt": payload.get("prompt", ""),
+                "output": payload.get("output", ""),
+                "params": payload.get("params", {}),
+                "stats": payload.get("stats", {}),
+                "tps_series": payload.get("tps_series", []),
+                "hardware": HARDWARE,
+            }
+            with BENCH_LOCK:
+                items = load_benchmarks()
+                items.insert(0, entry)
+                save_benchmarks(items)
+            self.send_json({"saved": entry})
+            return
+
+        if parsed.path == "/api/chat/stream":
+            req = self.read_json_body()
+            prompt = req.get("prompt", "").strip()
+            if not prompt:
+                self.send_json({"error": "Empty prompt"}, status=400)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            try:
+                for ev in ENGINE.stream_generate(
+                    prompt=prompt,
+                    max_tokens=req.get("max_tokens", 512),
+                    temp=req.get("temp", 0.6),
+                    top_k=req.get("top_k", 20),
+                    top_p=req.get("top_p", 0.95),
+                    seed=req.get("seed", 42),
+                    no_think=req.get("no_think", True),
+                    raw=req.get("raw", False),
+                    reset_before=req.get("reset_before", False),
+                ):
+                    msg = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                    self.wfile.write(msg)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                ENGINE.stop()
+            return
+
+        self.send_json({"error": "Not found"}, status=404)
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/benchmarks/"):
+            bid = parsed.path.split("/")[-1]
+            with BENCH_LOCK:
+                items = [x for x in load_benchmarks() if x.get("id") != bid]
+                save_benchmarks(items)
+            self.send_json({"deleted": bid})
+            return
+        self.send_json({"error": "Not found"}, status=404)
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def main():
+    global ENGINE, HARDWARE
+    ap = argparse.ArgumentParser(description="Qwen4 Bare-Metal Dashboard Server")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8420)
+    ap.add_argument("--model", default=os.path.join(ROOT_DIR, "weights", "model.q4bin"))
+    ap.add_argument("--engram", default=os.path.join(ROOT_DIR, "weights", "model.engram"))
+    ap.add_argument("--binary", default=os.path.join(ROOT_DIR, "qwen4"))
+    ap.add_argument("--ctx", type=int, default=4096)
+    ap.add_argument("--threads", type=int, default=0, help="Worker threads (0 = auto-detect Apple Silicon P-Cores)")
+    ap.add_argument("--tag", default="v1.1.0", help="Engine version label for benchmark tracking")
+    ap.add_argument("--pin-non-experts", action="store_true", help="Pin ~1.66 GiB always-active non-expert weights in anonymous RAM")
+    ap.add_argument("--pin-experts-gb", type=float, default=0.0, help="Pin up to N GiB of 3D routed-expert layers (0..K-1) in anonymous RAM")
+    ap.add_argument("--no-expert-prefetch", action="store_true", help="Disable post-router MADV_WILLNEED expert prefetching")
+    args = ap.parse_args()
+
+    HARDWARE = detect_hardware()
+    threads = args.threads if args.threads > 0 else max(1, HARDWARE.get("p_cores", 4))
+    ENGINE = Qwen4Engine(
+        args.binary, args.model, args.engram,
+        ctx=args.ctx, threads=threads, engine_tag=args.tag,
+        pin_non_experts=args.pin_non_experts,
+        pin_experts_gb=args.pin_experts_gb,
+        expert_prefetch=(not args.no_expert_prefetch),
+    )
+
+    httpd = ReusableThreadingHTTPServer((args.host, args.port), DashboardHandler)
+    print(f"[server] Dashboard live at http://{args.host}:{args.port} (tag={args.tag})", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[server] Shutting down...", flush=True)
+    finally:
+        ENGINE.close()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Qwen4-35B-A3B · Bare-Metal C11/NEON Dashboard</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #111827;
+    --panel-2: #161f31;
+    --border: #233049;
+    --text: #e5edf8;
+    --muted: #8b9bb8;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --purple: #a78bfa;
+    --red: #f87171;
+    --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(1200px 600px at 15% -10%, #162440 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: var(--sans);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(11, 15, 23, 0.85);
+    backdrop-filter: blur(12px);
+    flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 9px;
+    background: linear-gradient(135deg, #0ea5e9, #34d399);
+    display: grid; place-items: center;
+    font-family: var(--mono); font-weight: 800; font-size: 14px; color: #06101b;
+    box-shadow: 0 0 20px rgba(56, 189, 248, 0.25);
+  }
+  .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand .sub { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+  .hw-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .pill {
+    font-family: var(--mono); font-size: 11px; padding: 4px 9px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    color: var(--green); border-color: rgba(52, 211, 153, 0.35);
+    background: rgba(52, 211, 153, 0.08);
+  }
+  .status-pill.busy {
+    color: var(--amber); border-color: rgba(251, 191, 36, 0.35);
+    background: rgba(251, 191, 36, 0.08);
+  }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+  }
+  .tag-box {
+    display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted);
+  }
+  .tag-box input {
+    background: var(--panel); border: 1px solid var(--border); color: var(--accent);
+    font-family: var(--mono); font-size: 12px; padding: 4px 8px; border-radius: 6px; width: 175px;
+  }
+
+  /* Main 2-column grid */
+  main {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(420px, 1.12fr) minmax(420px, 1fr);
+    gap: 14px;
+    padding: 14px 18px;
+    overflow: hidden;
+  }
+  main > .card { min-height: 0; }
+  @media (max-width: 1020px) {
+    body { height: auto; overflow: auto; }
+    main { grid-template-columns: 1fr; overflow: visible; }
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .card-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    background: rgba(22, 31, 49, 0.55);
+    font-size: 12.5px; font-weight: 600; color: var(--text);
+  }
+  .card-hdr span.muted { color: var(--muted); font-weight: 400; font-family: var(--mono); font-size: 11px; }
+
+  /* Left: Chat & Benchmark Presets */
+  .presets-bar {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px;
+    border-bottom: 1px solid var(--border); background: rgba(15, 22, 36, 0.65);
+  }
+  .preset-btn {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    font-size: 11.5px; padding: 5px 10px; border-radius: 7px; cursor: pointer;
+    transition: all 0.15s;
+  }
+  .preset-btn:hover { border-color: var(--accent); color: var(--accent); transform: translateY(-1px); }
+  .preset-btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+
+  .chat-scroll {
+    flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .empty-state {
+    margin: auto; text-align: center; max-width: 440px; color: var(--muted);
+    font-size: 13px; line-height: 1.6;
+  }
+  .empty-state strong { color: var(--text); }
+  .msg { display: flex; flex-direction: column; gap: 6px; max-width: 96%; }
+  .msg.user { align-self: flex-end; }
+  .msg.assistant { align-self: flex-start; width: 100%; }
+  .bubble {
+    padding: 10px 13px; border-radius: 10px; font-size: 13.5px; line-height: 1.58;
+    word-break: break-word;
+  }
+  .msg.user .bubble {
+    background: #1a2d4a; border: 1px solid rgba(56, 189, 248, 0.35); color: #f0f7ff;
+  }
+  .msg.assistant .bubble {
+    background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .bubble pre {
+    background: #090d14; border: 1px solid #1e2a40; border-radius: 7px;
+    padding: 10px; overflow-x: auto; margin: 8px 0; font-family: var(--mono); font-size: 12px;
+  }
+  .bubble code { font-family: var(--mono); font-size: 12px; background: rgba(56,189,248,0.12); padding: 1px 4px; border-radius: 4px; }
+  .bubble pre code { background: none; padding: 0; }
+  .bubble h1, .bubble h2, .bubble h3 { font-size: 14.5px; margin: 8px 0 4px; color: var(--accent); }
+  .bubble ul, .bubble ol { margin: 6px 0 6px 18px; }
+  .think-box {
+    background: rgba(167, 139, 250, 0.08); border: 1px solid rgba(167, 139, 250, 0.25);
+    border-radius: 7px; padding: 7px 10px; margin-bottom: 8px; font-size: 12px; color: #c4b5fd;
+  }
+  .think-box summary { cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--purple); }
+  .msg-meta {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 0 2px;
+  }
+  .msg-meta .save-btn {
+    background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.4);
+    color: var(--green); font-family: var(--mono); font-size: 11px; padding: 3px 9px;
+    border-radius: 6px; cursor: pointer;
+  }
+  .msg-meta .save-btn:hover { background: rgba(52, 211, 153, 0.22); }
+  .msg-meta .save-btn.saved { color: var(--muted); border-color: var(--border); background: transparent; }
+
+  /* Composer */
+  .composer {
+    border-top: 1px solid var(--border); padding: 10px 12px; background: rgba(15, 22, 36, 0.85);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .controls-row {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 11.5px; color: var(--muted);
+  }
+  .controls-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .controls-row select, .controls-row input[type="number"] {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    font-family: var(--mono); font-size: 11.5px; padding: 3px 6px; border-radius: 5px;
+  }
+  .input-row { display: flex; gap: 8px; }
+  textarea {
+    flex: 1; resize: none; height: 48px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; color: var(--text); font-family: var(--sans); font-size: 13.5px;
+    padding: 10px 12px; outline: none;
+  }
+  textarea:focus { border-color: var(--accent); }
+  .btn {
+    border: none; border-radius: 8px; padding: 0 15px; font-weight: 600; font-size: 12.5px;
+    cursor: pointer; transition: opacity 0.15s;
+  }
+  .btn-primary { background: linear-gradient(135deg, #0ea5e9, #38bdf8); color: #05111d; }
+  .btn-danger { background: rgba(248, 113, 113, 0.15); border: 1px solid rgba(248, 113, 113, 0.45); color: var(--red); }
+  .btn-ghost {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    padding: 4px 10px; font-size: 11.5px; border-radius: 6px; cursor: pointer;
+  }
+  .btn-ghost:hover { color: var(--text); border-color: var(--accent); }
+  .btn-ghost:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  /* Right Pane: Telemetry & Benchmarks */
+  .right-col { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-height: 0; padding-right: 4px; padding-bottom: 8px; }
+  .right-col > * { flex-shrink: 0; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 13px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .kpi .val { font-family: var(--mono); font-size: 22px; font-weight: 700; color: var(--text); }
+  .kpi .val.green { color: var(--green); }
+  .kpi .val.accent { color: var(--accent); }
+  .kpi .val.amber { color: var(--amber); }
+  .kpi .val.purple { color: var(--purple); }
+  .kpi .sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  /* Memory Split Bar */
+  .mem-bar-wrap { padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .mem-bar {
+    height: 12px; border-radius: 6px; background: #0a101b; border: 1px solid var(--border);
+    overflow: hidden; display: flex;
+  }
+  .mem-seg-ram { background: linear-gradient(90deg, #0ea5e9, #34d399); transition: width 0.3s; }
+  .mem-legend {
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+
+  /* Chart */
+  .chart-wrap { padding: 10px 14px 12px; }
+  canvas#tpsChart { width: 100%; height: 138px; display: block; }
+
+  /* Automated Evaluation Box */
+  .eval-body {
+    padding: 11px 14px; font-size: 12.5px; line-height: 1.55; color: #cbd5e1;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .eval-bullets { list-style: none; display: flex; flex-direction: column; gap: 4px; }
+  .eval-bullets li::before { content: "▸ "; color: var(--green); font-weight: bold; }
+  .eval-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+
+  /* Benchmarks table */
+  .bench-list { max-height: 210px; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+  th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; background: rgba(22,31,49,0.5); position: sticky; top: 0; }
+  tr:hover td { background: rgba(56, 189, 248, 0.05); }
+  .delta {
+    display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10.5px; margin-left: 4px;
+  }
+  .delta.pos { background: rgba(52, 211, 153, 0.15); color: var(--green); }
+  .delta.neg { background: rgba(248, 113, 113, 0.15); color: var(--red); }
+  .base-badge {
+    background: rgba(56, 189, 248, 0.15); color: var(--accent); padding: 1px 6px; border-radius: 4px; font-size: 10px;
+  }
+  .tiny-btn {
+    background: transparent; border: 1px solid var(--border); color: var(--muted);
+    font-family: var(--mono); font-size: 10px; padding: 2px 6px; border-radius: 4px; cursor: pointer;
+  }
+  .tiny-btn:hover { color: var(--text); border-color: var(--accent); }
+  .toast {
+    position: fixed; bottom: 18px; right: 20px; background: #102a25; border: 1px solid var(--green);
+    color: var(--green); font-family: var(--mono); font-size: 12px; padding: 8px 14px;
+    border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 99;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <div class="logo">Q4</div>
+    <div>
+      <h1>Qwen4-35B-A3B · Bare-Metal C11 Engine</h1>
+      <div class="sub">No llama.cpp · No Metal/SDK · Mixed IQ2/Q4K RAM Trunk + F_NOCACHE SSD Engram</div>
+    </div>
+  </div>
+  <div class="hw-pills" id="hwPills">
+    <span class="pill status-pill" id="statusPill"><span class="dot"></span><span id="statusText">Connecting...</span></span>
+    <span class="pill" id="pillChip">Apple M2</span>
+    <span class="pill" id="pillRam">16 GB RAM</span>
+    <span class="pill" id="pillIsa">NEON DotProd + I8MM</span>
+  </div>
+  <div class="tag-box">
+    <span>Run Tag:</span>
+    <input id="runTagInput" type="text" value="v1.1.0" title="Label for saved benchmarks (e.g. v1.1.0, v1.1.0-exp2g)">
+  </div>
+</header>
+
+<main>
+  <!-- LEFT: Chat & Presets -->
+  <section class="card">
+    <div class="card-hdr">
+      <span>Live Chat &amp; Standardized Benchmarks</span>
+      <span class="muted" id="ctxStatus">Context: 0 / 4096 tok</span>
+    </div>
+
+    <div class="presets-bar" id="presetsBar">
+      <button class="preset-btn" data-preset="neon_en">⚡ Standard Bench (NEON)</button>
+      <button class="preset-btn" data-preset="code_c11">💻 Coding Bench (C11)</button>
+      <button class="preset-btn" data-preset="logic_think">🧠 Reasoning (Think)</button>
+      <button class="preset-btn" data-preset="engram_facts">📚 Engram Facts</button>
+    </div>
+
+    <div class="chat-scroll" id="chatScroll">
+      <div class="empty-state" id="emptyState">
+        <strong>Ready for your bare-metal benchmark!</strong><br>
+        Click one of the <strong>standardized benchmarks</strong> above (deterministic seed 42 + fresh context, ideal for before/after comparisons) or type any prompt below.
+      </div>
+    </div>
+
+    <div class="composer">
+      <div class="controls-row">
+        <label><input type="checkbox" id="chkNoThink" checked> Direct Answer (No-Think)</label>
+        <label>Max Tokens:
+          <select id="selMaxTok">
+            <option value="256">256</option>
+            <option value="512">512</option>
+            <option value="1024" selected>1024</option>
+            <option value="2048">2048</option>
+          </select>
+        </label>
+        <label>Temp:
+          <select id="selTemp">
+            <option value="0.0" selected>0.0 (Greedy / Reproducible)</option>
+            <option value="0.6">0.6 (Creative)</option>
+          </select>
+        </label>
+        <button class="btn-ghost" id="btnReset" style="margin-left:auto;">↺ Reset Context</button>
+      </div>
+      <div class="input-row">
+        <textarea id="promptInput" placeholder="Enter prompt… (Enter = Send, Shift+Enter = New line)"></textarea>
+        <button class="btn btn-primary" id="btnSend">Send</button>
+        <button class="btn btn-danger" id="btnStop" style="display:none;">Stop</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- RIGHT: Live Telemetry, Chart, Evaluation, Comparison -->
+  <section class="right-col">
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="lbl">Decode Throughput</div>
+        <div class="val green" id="kpiDecode">– tok/s</div>
+        <div class="sub" id="kpiDecodeSub">Peak: – | Tokens: 0</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Prefill / TTFT</div>
+        <div class="val accent" id="kpiPrefill">– tok/s</div>
+        <div class="sub" id="kpiPrefillSub">TTFT: – | Prompt: 0 tok</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">RAM Footprint (RSS)</div>
+        <div class="val purple" id="kpiRss">– GiB</div>
+        <div class="sub" id="kpiRssSub">of 16 GB Unified · 0 Swap</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Engram SSD &amp; CPU</div>
+        <div class="val amber" id="kpiEngram">– ms/tok</div>
+        <div class="sub" id="kpiCpuSub">CPU: – % (8-Core) | Reads: 0</div>
+      </div>
+    </div>
+
+    <!-- Memory Architecture Visual -->
+    <div class="card">
+      <div class="card-hdr">
+        <span>16 GB Unified Memory vs. SSD Engram</span>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="muted" id="memSummary">Trunk: 10.60 GiB mmap · Engram: 10.73 GiB F_NOCACHE</span>
+          <button class="tiny-btn" id="btnTogglePin" title="Toggle --pin-non-experts (~1.66 GiB hot non-expert weights in anonymous RAM)">Hot: OFF</button>
+          <select class="tiny-btn" id="selPinExp" title="Pin full 3D routed-expert layers (0..K-1) into anonymous RAM (--pin-experts-gb)" style="background:var(--panel-2);">
+            <option value="0">Exp Pin: 0G</option>
+            <option value="1">Exp Pin: 1G (5L)</option>
+            <option value="2">Exp Pin: 2G (10L)</option>
+            <option value="3">Exp Pin: 3G (15L)</option>
+          </select>
+        </div>
+      </div>
+      <div class="mem-bar-wrap">
+        <div class="mem-bar">
+          <div class="mem-seg-ram" id="memRamBar" style="width: 35%;"></div>
+        </div>
+        <div class="mem-legend">
+          <span id="memLegendLeft">Active in RAM (RSS): – GiB / 16.0 GB</span>
+          <span style="color:var(--amber);">SSD-offloaded: 10.73 GiB Engram (20.5B Params)</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Real-time tok/s Chart -->
+    <div class="card">
+      <div class="card-hdr">
+        <span>Live Token Throughput (tok/s per token)</span>
+        <span class="muted" id="chartLegend">Green = Live · Dashed = Baseline</span>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="tpsChart" width="620" height="150"></canvas>
+      </div>
+    </div>
+
+    <!-- Short Automated Evaluation & Share -->
+    <div class="card">
+      <div class="card-hdr">
+        <span>Quick Evaluation &amp; Share</span>
+        <span class="muted" id="evalTag">Waiting for first run</span>
+      </div>
+      <div class="eval-body">
+        <ul class="eval-bullets" id="evalBullets">
+          <li>Run a standardized benchmark on the left to generate an automatic evaluation and shareable report.</li>
+        </ul>
+        <div class="eval-actions">
+          <button class="btn-ghost" id="btnCopyMd" disabled>📋 Copy Markdown Report</button>
+          <button class="btn-ghost" id="btnDownloadPng" disabled>🖼 Download Share Card (PNG)</button>
+          <button class="btn-ghost" id="btnSaveLatest" disabled>★ Save Run as Benchmark</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Saved Benchmarks Table -->
+    <div class="card">
+      <div class="card-hdr">
+        <span>Saved Benchmarks (Before / After)</span>
+        <span class="muted" id="benchCount">0 saved</span>
+      </div>
+      <div class="bench-list">
+        <table>
+          <thead>
+            <tr>
+              <th>Tag</th>
+              <th>Preset</th>
+              <th>Decode</th>
+              <th>Prefill</th>
+              <th>RSS</th>
+              <th>Faults</th>
+              <th>Engram</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="benchTbody">
+            <tr><td colspan="8" style="color:var(--muted);text-align:center;padding:14px;">No benchmarks saved yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const PRESETS = {
+  neon_en: {
+    id: "neon_en",
+    name: "Standard Bench (NEON)",
+    prompt: "Explain in 4 concise, clear bullet points how ARM64 NEON SIMD works and why it accelerates local AI inference on Apple Silicon.",
+    max_tokens: 1024,
+    temp: 0.0,
+    no_think: true,
+    seed: 42
+  },
+  code_c11: {
+    id: "code_c11",
+    name: "Coding Bench (C11)",
+    prompt: "Write a compact, bug-free C11 ring buffer implementation for int32 values (init, push, pop) and explain its time complexity in 3 sentences.",
+    max_tokens: 1024,
+    temp: 0.0,
+    no_think: true,
+    seed: 42
+  },
+  logic_think: {
+    id: "logic_think",
+    name: "Reasoning (Think)",
+    prompt: "A farmer has chickens and rabbits. Altogether there are 35 heads and 94 legs. How many chickens and how many rabbits does the farmer have?",
+    max_tokens: 1024,
+    temp: 0.0,
+    no_think: false,
+    seed: 42
+  },
+  engram_facts: {
+    id: "engram_facts",
+    name: "Engram Facts",
+    prompt: "Name 5 major European capitals with their country, the river they sit on, and one concise historical fact in a single sentence each.",
+    max_tokens: 1024,
+    temp: 0.0,
+    no_think: true,
+    seed: 42
+  }
+};
+
+let serverInfo = null;
+let savedBenchmarks = [];
+let baselineId = null;
+let isGenerating = false;
+let latestRun = null;
+let liveSeries = [];
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function renderMarkdown(raw) {
+  let thinkHtml = "";
+  let body = raw;
+  const thinkOpen = body.indexOf("<think>");
+  if (thinkOpen !== -1) {
+    const thinkClose = body.indexOf("</think>", thinkOpen);
+    if (thinkClose !== -1) {
+      const th = body.slice(thinkOpen + 7, thinkClose).trim();
+      if (th.length > 0) {
+        thinkHtml = `<details class="think-box"><summary>🧠 Thinking (${th.length} chars)</summary><div style="margin-top:6px;white-space:pre-wrap;">${escapeHtml(th)}</div></details>`;
+      }
+      body = body.slice(0, thinkOpen) + body.slice(thinkClose + 8);
+    } else {
+      const th = body.slice(thinkOpen + 7).trim();
+      thinkHtml = `<details class="think-box" open><summary>🧠 Thinking…</summary><div style="margin-top:6px;white-space:pre-wrap;">${escapeHtml(th)}</div></details>`;
+      body = body.slice(0, thinkOpen);
+    }
+  }
+
+  const parts = body.trimStart().split(/```/);
+  let html = "";
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      const firstNl = parts[i].indexOf("\n");
+      const code = firstNl !== -1 ? parts[i].slice(firstNl + 1) : parts[i];
+      html += `<pre><code>${escapeHtml(code)}</code></pre>`;
+    } else {
+      let seg = escapeHtml(parts[i]);
+      seg = seg.replace(/^### (.+)$/gm, "<h3>$1</h3>");
+      seg = seg.replace(/^## (.+)$/gm, "<h2>$1</h2>");
+      seg = seg.replace(/^# (.+)$/gm, "<h1>$1</h1>");
+      seg = seg.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+      seg = seg.replace(/`([^`]+)`/g, "<code>$1</code>");
+      seg = seg.replace(/\n/g, "<br>");
+      html += seg;
+    }
+  }
+  return thinkHtml + html;
+}
+
+function setStatus(text, busy) {
+  $("statusText").textContent = text;
+  $("statusPill").classList.toggle("busy", !!busy);
+  $("btnSend").style.display = busy ? "none" : "inline-block";
+  $("btnStop").style.display = busy ? "inline-block" : "none";
+  document.querySelectorAll(".preset-btn").forEach(b => b.disabled = !!busy);
+}
+
+function updateMemoryBar(rssGib, majflt) {
+  const totalGb = (serverInfo && serverInfo.hardware.ram_gb) ? serverInfo.hardware.ram_gb : 16.0;
+  const pct = Math.min(100, Math.max(2, (rssGib / totalGb) * 100));
+  $("memRamBar").style.width = pct.toFixed(1) + "%";
+  const eng = (serverInfo && serverInfo.engine) ? serverInfo.engine : {};
+  const totPin = (eng.pinned_gib || 0) + (eng.pinned_exp_gib || 0);
+  const pinTxt = totPin > 0.01 ? ` (${totPin.toFixed(2)} GiB pinned)` : "";
+  $("memLegendLeft").textContent = `Active in RAM (RSS): ${rssGib.toFixed(2)} GiB / ${totalGb.toFixed(1)} GB (${pct.toFixed(0)}%)${pinTxt}`;
+  $("kpiRss").textContent = `${rssGib.toFixed(2)} GiB`;
+  const freeGb = Math.max(0, totalGb - rssGib);
+  const fltTxt = (majflt != null) ? ` · ${majflt} SSD faults` : (rssGib < 12.5 ? " · 0 Swap" : " · Tight");
+  $("kpiRssSub").textContent = `~${freeGb.toFixed(1)} GB headroom${fltTxt}`;
+}
+
+function drawChart(series, baselineSeries) {
+  const canvas = $("tpsChart");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const allVals = [...(series || []), ...(baselineSeries || [])].filter(v => v > 0 && v < 200);
+  const maxY = Math.max(12, Math.ceil((Math.max(...allVals, 10) * 1.18) / 2) * 2);
+  const maxX = Math.max(16, (series ? series.length : 0), (baselineSeries ? baselineSeries.length : 0));
+
+  const padL = 38, padR = 12, padT = 12, padB = 22;
+  const cw = W - padL - padR, ch = H - padT - padB;
+
+  ctx.strokeStyle = "#1e293b";
+  ctx.lineWidth = 1;
+  ctx.font = "10px ui-monospace, monospace";
+  ctx.fillStyle = "#64748b";
+  for (let g = 0; g <= 4; g++) {
+    const y = padT + ch * (1 - g / 4);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillText((maxY * g / 4).toFixed(0), 6, y + 3);
+  }
+
+  function plotLine(arr, color, dashed, fill) {
+    if (!arr || arr.length < 2) return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = dashed ? 1.5 : 2.2;
+    if (dashed) ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    arr.forEach((v, idx) => {
+      const clamped = Math.min(maxY, Math.max(0, v));
+      const x = padL + (idx / Math.max(1, maxX - 1)) * cw;
+      const y = padT + ch * (1 - clamped / maxY);
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    if (fill) {
+      ctx.lineTo(padL + ((arr.length - 1) / Math.max(1, maxX - 1)) * cw, padT + ch);
+      ctx.lineTo(padL, padT + ch);
+      ctx.closePath();
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + ch);
+      grad.addColorStop(0, "rgba(52, 211, 153, 0.25)");
+      grad.addColorStop(1, "rgba(52, 211, 153, 0.0)");
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  if (baselineSeries && baselineSeries.length > 1) {
+    plotLine(baselineSeries, "#64748b", true, false);
+  }
+  if (series && series.length > 1) {
+    plotLine(series, "#34d399", false, true);
+  }
+
+  ctx.fillStyle = "#64748b";
+  ctx.fillText("Token #1", padL, H - 5);
+  ctx.fillText(`Token #${maxX}`, W - 62, H - 5);
+}
+
+function updateEvaluation(run) {
+  if (!run || !run.stats) return;
+  const s = run.stats;
+  const engPerTok = (s.gen_tokens + s.prompt_tokens) > 0 ? (s.engram_wait_ms / (s.gen_tokens + s.prompt_tokens)) : 0;
+  const tokMs = s.decode_tps > 0 ? (1000 / s.decode_tps) : 0;
+  const hidePct = tokMs > 0 ? Math.max(0, Math.min(99.9, (1 - (engPerTok / tokMs)) * 100)) : 99.0;
+  const stopTxt = s.stop_reason === "eos" ? "Natural end (EOS)" :
+                  s.stop_reason === "length" ? `Token limit reached (${s.gen_tokens} tok)` : s.stop_reason;
+
+  $("evalTag").textContent = `${run.label} · ${run.preset_id}`;
+  const bullets = [
+    `<strong>Decode:</strong> ${s.decode_tps.toFixed(2)} tok/s (${s.gen_tokens} tokens in ${(s.decode_ms/1000).toFixed(2)}s, ~${tokMs.toFixed(0)} ms/token) · Stop: ${stopTxt}`,
+    `<strong>Prefill &amp; TTFT:</strong> ${s.prefill_tps.toFixed(1)} tok/s (${s.prompt_tokens} prompt tokens, TTFT ${(s.ttft_ms/1000).toFixed(2)}s)`,
+    `<strong>Memory Efficiency:</strong> Only ${s.rss_gib.toFixed(2)} GiB RSS out of ${serverInfo.hardware.ram_gb} GB RAM – 10.73 GiB Engram fully streamed from SSD via F_NOCACHE (0 swap!)`,
+    `<strong>Engram Prefetching:</strong> ${s.engram_wait_ms.toFixed(1)} ms total wait across ${s.engram_reads} SSD reads (${engPerTok.toFixed(2)} ms/tok → ~${hidePct.toFixed(1)}% hidden behind Layer-0 compute)`,
+    `<strong>CPU Utilization:</strong> Avg ${s.cpu_pct.toFixed(1)}% total on ${serverInfo.hardware.chip} (${serverInfo.engine.threads} P-Cores active)`
+  ];
+
+  if (s.majflt != null) {
+    const fltPerTok = (s.gen_tokens + s.prompt_tokens) > 0 ? (s.majflt / (s.gen_tokens + s.prompt_tokens)) : 0;
+    bullets.push(`<strong>SSD Page Faults (mmap):</strong> ${s.majflt.toLocaleString()} major faults (~${fltPerTok.toFixed(1)}/tok)`);
+  }
+
+  const base = savedBenchmarks.find(b => b.id === baselineId);
+  if (base && base.stats && base.stats.decode_tps > 0) {
+    const dDec = ((s.decode_tps - base.stats.decode_tps) / base.stats.decode_tps) * 100;
+    const sign = dDec >= 0 ? "+" : "";
+    bullets.push(`<strong>vs. Baseline (${base.label}):</strong> Decode ${sign}${dDec.toFixed(1)}% (${base.stats.decode_tps.toFixed(2)} → ${s.decode_tps.toFixed(2)} tok/s)`);
+  }
+
+  $("evalBullets").innerHTML = bullets.map(b => `<li>${b}</li>`).join("");
+  $("btnCopyMd").disabled = false;
+  $("btnDownloadPng").disabled = false;
+  $("btnSaveLatest").disabled = false;
+}
+
+function buildMarkdownReport(run) {
+  const s = run.stats;
+  const hw = serverInfo.hardware;
+  const engPerTok = (s.gen_tokens + s.prompt_tokens) > 0 ? (s.engram_wait_ms / (s.gen_tokens + s.prompt_tokens)) : 0;
+  const lines = [
+    `### Qwen4-35B-A3B Bare-Metal Benchmark (\`${run.label}\`)`,
+    ``,
+    `- **Hardware:** ${hw.chip} (${hw.p_cores}P + ${hw.e_cores}E Cores, ${hw.ram_gb} GB Unified RAM)`,
+    `- **Engine:** Pure C11 + ARM64 NEON (DotProd/I8MM) + pthreads (0 SDKs, no llama.cpp)`,
+    `- **Model:** Qwen4-35B-A3B \`UD-IQ2_XXS\` (10.60 GiB RAM trunk + 10.73 GiB SSD-streamed Engram via \`F_NOCACHE\`)`,
+    `- **Prompt (${run.preset_id}):** "${run.prompt}"`,
+    ``,
+    `| Metric | Value |`,
+    `| :--- | ---: |`,
+    `| **Decode Speed** | **${s.decode_tps.toFixed(2)} tok/s** (${s.gen_tokens} tok in ${(s.decode_ms/1000).toFixed(2)}s) |`,
+    `| **Prefill Speed** | **${s.prefill_tps.toFixed(1)} tok/s** (${s.prompt_tokens} tok, TTFT ${(s.ttft_ms/1000).toFixed(2)}s) |`,
+    `| **RAM Footprint (RSS)** | **${s.rss_gib.toFixed(2)} GiB** / ${hw.ram_gb} GB |`,
+    `| **Engram SSD Wait** | **${s.engram_wait_ms.toFixed(1)} ms** (${s.engram_reads} reads, ${engPerTok.toFixed(2)} ms/tok) |`,
+    ...(s.majflt != null ? [`| **Major Page Faults (mmap)** | **${s.majflt}** (${((s.majflt) / Math.max(1, s.gen_tokens + s.prompt_tokens)).toFixed(1)}/tok) |`] : []),
+    `| **CPU Utilization** | **${s.cpu_pct.toFixed(1)}%** (4 P-Cores) |`,
+  ];
+  return lines.join("\n");
+}
+
+function downloadShareCardPng(run) {
+  const c = document.createElement("canvas");
+  c.width = 1200; c.height = 630;
+  const ctx = c.getContext("2d");
+
+  const bg = ctx.createLinearGradient(0, 0, 1200, 630);
+  bg.addColorStop(0, "#0b1120");
+  bg.addColorStop(1, "#0f172a");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 1200, 630);
+
+  const bar = ctx.createLinearGradient(0, 0, 1200, 0);
+  bar.addColorStop(0, "#0ea5e9");
+  bar.addColorStop(1, "#34d399");
+  ctx.fillStyle = bar;
+  ctx.fillRect(0, 0, 1200, 6);
+
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "bold 36px -apple-system, sans-serif";
+  ctx.fillText("Qwen4-35B-A3B · Bare-Metal C11 / ARM64 NEON", 54, 78);
+
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "20px ui-monospace, monospace";
+  const hw = serverInfo.hardware;
+  ctx.fillText(`${hw.chip} (${hw.ram_gb} GB RAM) · No llama.cpp · No Metal/SDK · Tag: ${run.label}`, 54, 114);
+
+  const s = run.stats;
+  const engPerTok = (s.gen_tokens + s.prompt_tokens) > 0 ? (s.engram_wait_ms / (s.gen_tokens + s.prompt_tokens)) : 0;
+  const cards = [
+    { lbl: "DECODE SPEED", val: `${s.decode_tps.toFixed(2)} tok/s`, sub: `${s.gen_tokens} tok in ${(s.decode_ms/1000).toFixed(2)}s`, col: "#34d399" },
+    { lbl: "PREFILL / TTFT", val: `${s.prefill_tps.toFixed(1)} tok/s`, sub: `TTFT ${(s.ttft_ms/1000).toFixed(2)}s (${s.prompt_tokens} tok)`, col: "#38bdf8" },
+    { lbl: "RAM FOOTPRINT", val: `${s.rss_gib.toFixed(2)} GiB`, sub: `of ${hw.ram_gb} GB · 10.7G Engram SSD`, col: "#a78bfa" },
+    { lbl: "ENGRAM SSD WAIT", val: `${engPerTok.toFixed(2)} ms/tok`, sub: `${s.engram_reads} SSD reads · CPU ${s.cpu_pct.toFixed(0)}%`, col: "#fbbf24" }
+  ];
+  cards.forEach((k, idx) => {
+    const x = 54 + idx * 278, y = 152, w = 260, h = 136;
+    ctx.fillStyle = "#162033";
+    ctx.strokeStyle = "#263550";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, 14); ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = "#8b9bb8";
+    ctx.font = "bold 14px ui-monospace, monospace";
+    ctx.fillText(k.lbl, x + 18, y + 32, w - 36);
+
+    ctx.fillStyle = k.col;
+    ctx.font = "bold 32px ui-monospace, monospace";
+    ctx.fillText(k.val, x + 18, y + 80, w - 36);
+
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "12.5px ui-monospace, monospace";
+    ctx.fillText(k.sub, x + 18, y + 114, w - 36);
+  });
+
+  ctx.fillStyle = "#162033";
+  ctx.strokeStyle = "#263550";
+  ctx.beginPath(); ctx.roundRect(54, 316, 1094, 210, 14); ctx.fill(); ctx.stroke();
+
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "bold 15px ui-monospace, monospace";
+  ctx.fillText(`THROUGHPUT TIMELINE (${run.preset_id}) · Prompt: "${run.prompt.slice(0, 68)}${run.prompt.length > 68 ? "…" : ""}"`, 74, 348);
+
+  const series = run.tps_series || [];
+  if (series.length > 1) {
+    const maxY = Math.max(12, Math.max(...series) * 1.15);
+    const px = 80, py = 368, pw = 1040, ph = 134;
+    ctx.strokeStyle = "#34d399";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    series.forEach((v, i) => {
+      const x = px + (i / (series.length - 1)) * pw;
+      const y = py + ph * (1 - Math.min(maxY, v) / maxY);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = "#64748b";
+  ctx.font = "16px ui-monospace, monospace";
+  ctx.fillText(`35B MoE (3B active, 256 experts) + 20.5B Engram · 30 Gated DeltaNet + 10 QSA + 4-Stream Hyper-Connections · ${new Date().toISOString().slice(0,10)}`, 54, 582);
+
+  const a = document.createElement("a");
+  a.download = `qwen4-benchmark-${run.label}-${run.preset_id}.png`;
+  a.href = c.toDataURL("image/png");
+  a.click();
+  showToast("Share Card PNG downloaded!");
+}
+
+function renderBenchmarksTable() {
+  const tb = $("benchTbody");
+  $("benchCount").textContent = `${savedBenchmarks.length} saved`;
+  if (savedBenchmarks.length === 0) {
+    tb.innerHTML = `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:14px;">No benchmarks saved yet.</td></tr>`;
+    return;
+  }
+  if (!baselineId && savedBenchmarks.length > 0) {
+    baselineId = savedBenchmarks[savedBenchmarks.length - 1].id;
+  }
+  const base = savedBenchmarks.find(b => b.id === baselineId);
+
+  tb.innerHTML = savedBenchmarks.map(b => {
+    const s = b.stats || {};
+    const isBase = b.id === baselineId;
+    let deltaHtml = "";
+    if (!isBase && base && base.stats && base.stats.decode_tps > 0 && s.decode_tps > 0) {
+      const d = ((s.decode_tps - base.stats.decode_tps) / base.stats.decode_tps) * 100;
+      const cls = d >= 0 ? "pos" : "neg";
+      deltaHtml = `<span class="delta ${cls}">${d >= 0 ? "+" : ""}${d.toFixed(1)}%</span>`;
+    }
+    const engMs = s.engram_wait_ms != null ? `${s.engram_wait_ms.toFixed(1)}ms` : "–";
+    const fltTxt = s.majflt != null ? `${s.majflt}` : "–";
+    return `<tr>
+      <td><strong>${escapeHtml(b.label)}</strong> ${isBase ? '<span class="base-badge">BASE</span>' : ''}</td>
+      <td>${escapeHtml(b.preset_id || "custom")}</td>
+      <td style="color:var(--green);">${(s.decode_tps||0).toFixed(2)} t/s${deltaHtml}</td>
+      <td style="color:var(--accent);">${(s.prefill_tps||0).toFixed(1)} t/s</td>
+      <td>${(s.rss_gib||0).toFixed(2)}G</td>
+      <td>${fltTxt}</td>
+      <td>${engMs}</td>
+      <td>
+        <button class="tiny-btn" onclick="setBaseline('${b.id}')" title="Set as comparison baseline">Base</button>
+        <button class="tiny-btn" onclick="downloadBenchPng('${b.id}')" title="Download Share Card PNG">PNG</button>
+        <button class="tiny-btn" onclick="copyBenchMd('${b.id}')" title="Copy Markdown report">MD</button>
+        <button class="tiny-btn" onclick="deleteBench('${b.id}')" title="Delete">✕</button>
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+window.setBaseline = function(id) {
+  baselineId = id;
+  renderBenchmarksTable();
+  const base = savedBenchmarks.find(b => b.id === baselineId);
+  drawChart(liveSeries, base ? base.tps_series : null);
+  if (latestRun) updateEvaluation(latestRun);
+  showToast("Baseline updated for comparison");
+};
+
+window.copyBenchMd = function(id) {
+  const b = savedBenchmarks.find(x => x.id === id);
+  if (!b) return;
+  navigator.clipboard.writeText(buildMarkdownReport(b));
+  showToast("Markdown report copied to clipboard!");
+};
+
+window.downloadBenchPng = function(id) {
+  const b = savedBenchmarks.find(x => x.id === id);
+  if (!b) return;
+  downloadShareCardPng(b);
+};
+
+window.deleteBench = async function(id) {
+  await fetch(`/api/benchmarks/${id}`, { method: "DELETE" });
+  if (baselineId === id) baselineId = null;
+  await loadBenchmarks();
+};
+
+async function saveRun(run, btnEl) {
+  const payload = { ...run, label: $("runTagInput").value.trim() || run.label };
+  const res = await fetch("/api/benchmarks/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    if (btnEl) { btnEl.textContent = "✓ Saved"; btnEl.classList.add("saved"); btnEl.disabled = true; }
+    await loadBenchmarks();
+    showToast(`Benchmark "${payload.label}" saved!`);
+  }
+}
+
+async function loadBenchmarks() {
+  const res = await fetch("/api/benchmarks");
+  const data = await res.json();
+  savedBenchmarks = data.benchmarks || [];
+  renderBenchmarksTable();
+}
+
+async function loadInfo() {
+  const res = await fetch("/api/info");
+  serverInfo = await res.json();
+  const hw = serverInfo.hardware;
+  const eng = serverInfo.engine;
+  $("pillChip").innerHTML = `<strong>${hw.chip}</strong> (${hw.p_cores}P+${hw.e_cores}E)`;
+  $("pillRam").innerHTML = `<strong>${hw.ram_gb} GB</strong> Unified`;
+  $("pillIsa").innerHTML = `NEON ${hw.dotprod ? "DotProd" : ""} ${hw.i8mm ? "+ I8MM" : ""}`;
+  $("runTagInput").value = eng.tag || "v1-baseline";
+  $("ctxStatus").textContent = `Context: ${eng.ctx_used || 0} / ${eng.ctx || 4096} tok`;
+  const pinOn = !!eng.pin_non_experts;
+  const expPinG = eng.pinned_exp_gib || 0;
+  const expPinL = eng.pinned_exp_layers || 0;
+  const totPinG = (eng.pinned_gib || 0) + expPinG;
+  const pinDesc = totPinG > 0.01
+    ? `${totPinG.toFixed(2)} GiB pinned${expPinL > 0 ? ` (${expPinL}L exp)` : ""} + mmap`
+    : "10.60 GiB mmap (MADV_RANDOM)";
+  $("memSummary").textContent = `Trunk: ${pinDesc} · Engram: ${eng.engram_gib} GiB F_NOCACHE`;
+  const pinBtn = $("btnTogglePin");
+  pinBtn.textContent = pinOn ? `Hot: ON (${(eng.pinned_gib || 1.66).toFixed(2)}G)` : "Hot: OFF";
+  pinBtn.style.borderColor = pinOn ? "var(--purple)" : "var(--border)";
+  pinBtn.style.color = pinOn ? "var(--purple)" : "var(--muted)";
+  const selExp = $("selPinExp");
+  const curExpOpt = Math.round(eng.pin_experts_gb || 0);
+  selExp.value = String(Math.min(3, Math.max(0, curExpOpt)));
+  selExp.style.borderColor = curExpOpt > 0 ? "var(--purple)" : "var(--border)";
+  selExp.style.color = curExpOpt > 0 ? "var(--purple)" : "var(--muted)";
+  updateMemoryBar(eng.rss_gib || 0, null);
+  setStatus(`Ready · ${eng.tag}`, false);
+}
+
+async function runPrompt(prompt, opts = {}) {
+  if (isGenerating || !prompt.trim()) return;
+  isGenerating = true;
+  setStatus("Prefilling...", true);
+
+  const empty = $("emptyState");
+  if (empty) empty.remove();
+
+  const chat = $("chatScroll");
+  if (opts.reset_before) {
+    chat.innerHTML = "";
+  }
+
+  const uMsg = document.createElement("div");
+  uMsg.className = "msg user";
+  uMsg.innerHTML = `<div class="bubble">${escapeHtml(prompt).replace(/\n/g, "<br>")}</div>`;
+  chat.appendChild(uMsg);
+
+  const aMsg = document.createElement("div");
+  aMsg.className = "msg assistant";
+  const aBubble = document.createElement("div");
+  aBubble.className = "bubble";
+  aBubble.innerHTML = `<span style="color:var(--muted);font-family:var(--mono);font-size:12px;">Prefilling…</span>`;
+  const aMeta = document.createElement("div");
+  aMeta.className = "msg-meta";
+  aMsg.appendChild(aBubble);
+  aMsg.appendChild(aMeta);
+  chat.appendChild(aMsg);
+  chat.scrollTop = chat.scrollHeight;
+
+  const params = {
+    prompt,
+    max_tokens: opts.max_tokens ?? parseInt($("selMaxTok").value, 10),
+    temp: opts.temp ?? parseFloat($("selTemp").value),
+    top_k: 20,
+    top_p: 0.95,
+    seed: opts.seed ?? 42,
+    no_think: opts.no_think ?? $("chkNoThink").checked,
+    reset_before: !!opts.reset_before
+  };
+
+  liveSeries = [];
+  let fullText = "";
+  let peakTps = 0;
+  const base = savedBenchmarks.find(b => b.id === baselineId);
+  const baseSeries = base ? base.tps_series : null;
+  drawChart([], baseSeries);
+
+  try {
+    const resp = await fetch("/api/chat/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params)
+    });
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n\n");
+      buf = lines.pop();
+
+      for (const chunk of lines) {
+        if (!chunk.startsWith("data: ")) continue;
+        const ev = JSON.parse(chunk.slice(6));
+
+        if (ev.type === "prefill_start") {
+          setStatus(`Prefill (${ev.prompt_tokens} tok)...`, true);
+        } else if (ev.type === "prefill_done") {
+          setStatus("Decoding...", true);
+          $("kpiPrefill").textContent = `${ev.prefill_tps.toFixed(1)} tok/s`;
+          $("kpiPrefillSub").textContent = `Prefill: ${(ev.prefill_ms/1000).toFixed(2)}s | Prompt: ${ev.prompt_tokens} tok`;
+          updateMemoryBar(ev.rss_gib);
+          $("ctxStatus").textContent = `Context: ${ev.ctx_used} / ${serverInfo.engine.ctx} tok`;
+          aBubble.innerHTML = "";
+        } else if (ev.type === "token") {
+          fullText += ev.text;
+          aBubble.innerHTML = renderMarkdown(fullText);
+          chat.scrollTop = chat.scrollHeight;
+          if (ev.step > 1 && ev.inst_tps > 0 && ev.inst_tps < 120) {
+            liveSeries.push(Number(ev.inst_tps.toFixed(2)));
+            if (ev.inst_tps > peakTps) peakTps = ev.inst_tps;
+          }
+          $("kpiDecode").textContent = `${(ev.avg_tps || ev.inst_tps).toFixed(2)} tok/s`;
+          $("kpiDecodeSub").textContent = `Peak: ${peakTps.toFixed(1)} | Tokens: ${ev.step}`;
+          $("kpiCpuSub").textContent = `CPU: ${ev.cpu_pct.toFixed(1)}% (8-Core) | Live`;
+          updateMemoryBar(ev.rss_gib);
+          if (liveSeries.length % 2 === 0 || liveSeries.length < 10) {
+            drawChart(liveSeries, baseSeries);
+          }
+        } else if (ev.type === "done") {
+          drawChart(liveSeries, baseSeries);
+          const engPerTok = (ev.gen_tokens + ev.prompt_tokens) > 0
+            ? (ev.engram_wait_ms / (ev.gen_tokens + ev.prompt_tokens)) : 0;
+          $("kpiDecode").textContent = `${ev.decode_tps.toFixed(2)} tok/s`;
+          $("kpiDecodeSub").textContent = `Peak: ${peakTps.toFixed(1)} | Tokens: ${ev.gen_tokens} (${ev.stop_reason})`;
+          $("kpiPrefill").textContent = `${ev.prefill_tps.toFixed(1)} tok/s`;
+          $("kpiPrefillSub").textContent = `TTFT: ${(ev.ttft_ms/1000).toFixed(2)}s | Prompt: ${ev.prompt_tokens} tok`;
+          $("kpiEngram").textContent = `${engPerTok.toFixed(2)} ms/tok`;
+          $("kpiCpuSub").textContent = `CPU: ${ev.cpu_pct.toFixed(1)}% | ${ev.engram_reads} SSD Reads (${ev.engram_wait_ms.toFixed(1)} ms)`;
+          $("ctxStatus").textContent = `Context: ${ev.ctx_used} / ${serverInfo.engine.ctx} tok`;
+          updateMemoryBar(ev.rss_gib, ev.majflt);
+
+          latestRun = {
+            label: $("runTagInput").value.trim() || serverInfo.engine.tag,
+            preset_id: opts.preset_id || "custom",
+            prompt,
+            output: fullText,
+            params,
+            stats: ev,
+            tps_series: [...liveSeries]
+          };
+          updateEvaluation(latestRun);
+
+          const saveBtn = document.createElement("button");
+          saveBtn.className = "save-btn";
+          saveBtn.textContent = "★ Save as Benchmark";
+          const captured = latestRun;
+          saveBtn.onclick = () => saveRun(captured, saveBtn);
+
+          const infoSpan = document.createElement("span");
+          const fltPart = ev.majflt != null ? ` · ${ev.majflt} SSD faults` : "";
+          infoSpan.textContent = `${ev.decode_tps.toFixed(2)} tok/s · TTFT ${(ev.ttft_ms/1000).toFixed(2)}s · ${ev.rss_gib.toFixed(2)} GiB RSS${fltPart} · Engram ${engPerTok.toFixed(2)} ms/tok · Stop: ${ev.stop_reason}`;
+          aMeta.appendChild(infoSpan);
+          aMeta.appendChild(saveBtn);
+        } else if (ev.type === "error") {
+          aBubble.innerHTML = `<span style="color:var(--red);">Error: ${escapeHtml(ev.message)}</span>`;
+        }
+      }
+    }
+  } catch (err) {
+    aBubble.innerHTML = `<span style="color:var(--red);">Connection error: ${escapeHtml(String(err))}</span>`;
+  } finally {
+    isGenerating = false;
+    setStatus(`Ready · ${$("runTagInput").value.trim() || "v1-baseline"}`, false);
+  }
+}
+
+$("btnSend").onclick = () => {
+  const txt = $("promptInput").value.trim();
+  if (!txt) return;
+  $("promptInput").value = "";
+  runPrompt(txt, { preset_id: "custom", reset_before: false });
+};
+$("promptInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("btnSend").click();
+  }
+});
+$("btnStop").onclick = async () => {
+  await fetch("/api/stop", { method: "POST" });
+  showToast("Stop signal sent");
+};
+$("btnReset").onclick = async () => {
+  if (isGenerating) return;
+  await fetch("/api/reset", { method: "POST" });
+  $("chatScroll").innerHTML = `<div class="empty-state" id="emptyState">Context &amp; DeltaNet/KV cache reset. Ready for the next run!</div>`;
+  $("ctxStatus").textContent = `Context: 0 / ${serverInfo ? serverInfo.engine.ctx : 4096} tok`;
+  showToast("Context reset");
+};
+document.querySelectorAll(".preset-btn").forEach(btn => {
+  btn.onclick = () => {
+    const p = PRESETS[btn.dataset.preset];
+    if (!p) return;
+    $("chkNoThink").checked = p.no_think;
+    $("selMaxTok").value = String(p.max_tokens);
+    $("selTemp").value = p.temp.toFixed(1);
+    runPrompt(p.prompt, {
+      preset_id: p.id,
+      max_tokens: p.max_tokens,
+      temp: p.temp,
+      no_think: p.no_think,
+      seed: p.seed,
+      reset_before: true
+    });
+  };
+});
+$("btnCopyMd").onclick = () => {
+  if (!latestRun) return;
+  navigator.clipboard.writeText(buildMarkdownReport(latestRun));
+  showToast("Markdown report copied to clipboard!");
+};
+$("btnDownloadPng").onclick = () => {
+  if (!latestRun) return;
+  downloadShareCardPng(latestRun);
+};
+$("btnSaveLatest").onclick = () => {
+  if (!latestRun) return;
+  saveRun(latestRun, $("btnSaveLatest"));
+};
+async function reconfigurePin(nextPin, nextExpGb) {
+  if (isGenerating || !serverInfo) return;
+  const tagParts = ["v1.1"];
+  if (nextPin) tagParts.push("pin");
+  if (nextExpGb > 0) tagParts.push(`exp${nextExpGb}g`);
+  if (!nextPin && nextExpGb <= 0) tagParts.push("mmap");
+  const nextTag = tagParts.join("-");
+
+  $("btnTogglePin").disabled = true;
+  $("selPinExp").disabled = true;
+  setStatus(`Reloading (${nextTag})...`, true);
+  try {
+    const res = await fetch("/api/engine/reconfigure", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin_non_experts: nextPin, pin_experts_gb: nextExpGb, tag: nextTag })
+    });
+    if (res.ok) {
+      await loadInfo();
+      const eng = serverInfo.engine;
+      const totPin = ((eng.pinned_gib || 0) + (eng.pinned_exp_gib || 0)).toFixed(2);
+      $("chatScroll").innerHTML = `<div class="empty-state" id="emptyState">Engine reloaded (<strong>${escapeHtml(nextTag)}</strong> · ${totPin} GiB pinned${eng.pinned_exp_layers ? `, ${eng.pinned_exp_layers} expert layers` : ""}). Ready to benchmark!</div>`;
+      showToast(`Reloaded: ${totPin} GiB pinned in RAM`);
+    } else {
+      const err = await res.json();
+      showToast(err.error || "Failed to reconfigure engine");
+    }
+  } finally {
+    $("btnTogglePin").disabled = false;
+    $("selPinExp").disabled = false;
+  }
+}
+$("btnTogglePin").onclick = () => {
+  if (!serverInfo) return;
+  reconfigurePin(!serverInfo.engine.pin_non_experts, Number($("selPinExp").value || 0));
+};
+$("selPinExp").onchange = () => {
+  if (!serverInfo) return;
+  const expG = Number($("selPinExp").value || 0);
+  reconfigurePin(serverInfo.engine.pin_non_experts || expG > 0, expG);
+};
+
+(async () => {
+  await loadInfo();
+  await loadBenchmarks();
+  const base = savedBenchmarks.find(b => b.id === baselineId);
+  drawChart([], base ? base.tps_series : null);
+})();
+</script>
+</body>
+</html>
