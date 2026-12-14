@@ -93,6 +93,8 @@ typedef struct {
     q4_tokenizer_t *tok;
     q4_engram_t    *engram;
     q4_pool_t      *pool;
+    int             decode_threads;
+    int             prefill_threads;
 
     /* Global tensors */
     q4_tensor_t token_embd;
@@ -183,6 +185,7 @@ typedef struct {
     double pin_experts_gb;     /* GiB of 3D routed-expert layers (0..K-1) to pin in anonymous RAM (default: 0.0) */
     int    expert_prefetch;    /* 1 = madvise(MADV_WILLNEED) on chosen top-k experts after router (default: 1) */
     int    expert_madv_random; /* 1 = madvise(MADV_RANDOM) on 3D routed-expert tensors only (default: 1) */
+    int    prefill_threads;    /* Threads for batched prefill (0 = same as n_threads; > n_threads wakes E-Core helpers) */
 } q4_load_opts_t;
 
 static inline q4_load_opts_t q4_load_opts_default(void) {
@@ -191,6 +194,7 @@ static inline q4_load_opts_t q4_load_opts_default(void) {
         .pin_experts_gb     = 0.0,
         .expert_prefetch    = 1,
         .expert_madv_random = 1,
+        .prefill_threads    = 0,
     };
     return o;
 }

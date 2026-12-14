@@ -268,7 +268,12 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
         }
     }
 
-    m->pool = q4_pool_create(n_threads > 0 ? n_threads : 4);
+    int dec_t = (n_threads > 0) ? n_threads : 4;
+    int pf_t  = (opts.prefill_threads > 0) ? opts.prefill_threads : dec_t;
+    if (pf_t < dec_t) pf_t = dec_t;
+    m->pool            = q4_pool_create_hybrid(dec_t, pf_t);
+    m->decode_threads  = q4_pool_nthreads(m->pool);
+    m->prefill_threads = q4_pool_max_threads(m->pool);
 
     /* Apply targeted madvise hints and optionally allocate anonymous RAM for hot non-expert weights:
      *  - 3D routed experts (expert_stride > 0) & token_embd: MADV_RANDOM (disables wasteful OS read-ahead)
@@ -533,7 +538,7 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
     m->scratch_q8_k  = (q4_block_q8_k_t *)aligned_calloc((max_k + 255) / 256 + 1, sizeof(q4_block_q8_k_t));
     m->scratch_q8_0  = (q4_block_q8_0_t *)aligned_calloc((max_k + 31) / 32 + 1, sizeof(q4_block_q8_0_t));
 
-    int nt_pool = q4_pool_nthreads(m->pool);
+    int nt_pool = q4_pool_max_threads(m->pool);
     size_t max_ff = (hp->moe_ff_size > hp->shared_ff_size) ? hp->moe_ff_size : hp->shared_ff_size;
     for (int t = 0; t < nt_pool; t++) {
         m->moe_thr_acc[t]  = (float *)aligned_calloc(H, sizeof(float));
@@ -568,7 +573,7 @@ void q4_model_reset(q4_model_t *m) {
 
 void q4_model_free(q4_model_t *m) {
     if (!m) return;
-    int nt_pool = m->pool ? q4_pool_nthreads(m->pool) : 0;
+    int nt_pool = m->pool ? q4_pool_max_threads(m->pool) : 0;
     for (int t = 0; t < nt_pool; t++) {
         free(m->moe_thr_acc[t]);
         free(m->moe_thr_gate[t]);
@@ -756,10 +761,11 @@ typedef struct {
     const float      *beta;
     const float      *g;
     float            *out;
+    _Alignas(128) atomic_int next_head;
 } q4_gdn_ctx_t;
 
 static void gdn_heads_worker(int tid, int n_threads, void *arg) {
-    const q4_gdn_ctx_t *c = (const q4_gdn_ctx_t *)arg;
+    q4_gdn_ctx_t *c = (q4_gdn_ctx_t *)arg;
     const q4_hparams_t *hp = &c->m->hp;
     const int nv = (int)hp->ssm_n_v_heads;
     const int nk = (int)hp->ssm_n_k_heads;
@@ -770,11 +776,14 @@ static void gdn_heads_worker(int tid, int n_threads, void *arg) {
 
     int h0 = (nv * tid) / n_threads;
     int h1 = (nv * (tid + 1)) / n_threads;
+    const int dynamic = (n_threads > 4);
 
     float kv_mem[256];
     float delta[256];
 
-    for (int vh = h0; vh < h1; vh++) {
+    for (int iter = 0; ; iter++) {
+        int vh = dynamic ? atomic_fetch_add_explicit(&c->next_head, 1, memory_order_relaxed) : (h0 + iter);
+        if (vh >= (dynamic ? nv : h1)) break;
         /* GGUF _LinearAttentionVReorderBase (Qwen3.5/Qwen4Exp) stores V/Z/alpha/beta in tiled order:
          * [k0_v0, k1_v1, ..., k(nk-1)_v(nk-1), k0_v(nk), ...] so kh = vh % nk! */
         const int kh = vh % nk;
@@ -911,6 +920,7 @@ static void run_gated_deltanet(q4_model_t *m, const q4_layer_t *L, int il) {
         .q = q, .k = k, .v = v, .z = z, .beta = beta, .g = g,
         .out = m->ssm_out_buf,
     };
+    atomic_init(&gctx.next_head, 0);
     q4_pool_run(m->pool, gdn_heads_worker, &gctx);
 
     void *sc = q4_dtype_needs_q8k(L->ssm_out.dtype) ? (void *)m->scratch_q8_k : (void *)m->scratch_q8_0;
@@ -924,10 +934,11 @@ typedef struct {
     int               n_sel;
     const int32_t    *sel_cells;
     float             scale;
+    _Alignas(128) atomic_int next_head;
 } q4_qsa_ctx_t;
 
 static void qsa_heads_worker(int tid, int n_threads, void *arg) {
-    const q4_qsa_ctx_t *c = (const q4_qsa_ctx_t *)arg;
+    q4_qsa_ctx_t *c = (q4_qsa_ctx_t *)arg;
     const q4_model_t   *m = c->m;
     const q4_hparams_t *hp = &m->hp;
     const int n_heads   = (int)hp->n_heads;
@@ -939,9 +950,12 @@ static void qsa_heads_worker(int tid, int n_threads, void *arg) {
 
     int h0 = (n_heads * tid) / n_threads;
     int h1 = (n_heads * (tid + 1)) / n_threads;
+    const int dynamic = (n_threads > 4);
 
     /* Streaming FlashAttention-style online softmax (zero O(seq_len) score buffer needed!) */
-    for (int h = h0; h < h1; h++) {
+    for (int iter = 0; ; iter++) {
+        int h = dynamic ? atomic_fetch_add_explicit(&c->next_head, 1, memory_order_relaxed) : (h0 + iter);
+        if (h >= (dynamic ? n_heads : h1)) break;
         const int kvh = h / kv_group;
         const float *qh = m->q_buf + h * hd;
         float *oh = m->attn_out_buf + h * hd;
@@ -1112,6 +1126,7 @@ static void run_qsa_attention(q4_model_t *m, const q4_layer_t *L, int il) {
         .m = m, .il = il, .n_sel = n_sel, .sel_cells = m->sel_cells,
         .scale = 1.0f / sqrtf((float)hd),
     };
+    atomic_init(&actx.next_head, 0);
     q4_pool_run(m->pool, qsa_heads_worker, &actx);
 
     /* 4. Output projection */
@@ -1639,17 +1654,19 @@ static void run_ple_layer_batch(q4_model_t *m, const q4_layer_t *L, q4_batch_ws_
 }
 
 /* Single-barrier parallel DeltaNet recurrent pass over B tokens:
- * Each thread owns 8 V-heads and steps b = 0..B-1 keeping each [128x128] S matrix hot in L2 cache! */
+ * Each thread grabs V-heads (statically for <=4 P-Cores, dynamically for >4 Hybrid Cores)
+ * and steps b = 0..B-1 keeping each [128x128] S matrix hot in L2 cache! */
 typedef struct {
     q4_model_t       *m;
     const q4_layer_t *L;
     q4_batch_ws_t    *ws;
     int               il;
     int               B;
+    _Alignas(128) atomic_int next_head;
 } q4_gdn_batch_ctx_t;
 
 static void gdn_batch_heads_worker(int tid, int n_threads, void *arg) {
-    const q4_gdn_batch_ctx_t *c = (const q4_gdn_batch_ctx_t *)arg;
+    q4_gdn_batch_ctx_t *c = (q4_gdn_batch_ctx_t *)arg;
     const q4_hparams_t *hp = &c->m->hp;
     const q4_batch_ws_t *ws = c->ws;
     const int nv       = (int)hp->ssm_n_v_heads;
@@ -1665,11 +1682,14 @@ static void gdn_batch_heads_worker(int tid, int n_threads, void *arg) {
 
     int h0 = (nv * tid) / n_threads;
     int h1 = (nv * (tid + 1)) / n_threads;
+    const int dynamic = (n_threads > 4);
 
     float kv_mem[256];
     float delta[256];
 
-    for (int vh = h0; vh < h1; vh++) {
+    for (int iter = 0; ; iter++) {
+        int vh = dynamic ? atomic_fetch_add_explicit(&c->next_head, 1, memory_order_relaxed) : (h0 + iter);
+        if (vh >= (dynamic ? nv : h1)) break;
         const int kh = vh % nk;
         float *S = c->m->ssm_state[c->il] + (size_t)vh * d * d;
 
@@ -1791,6 +1811,7 @@ static void run_gated_deltanet_batch(q4_model_t *m, const q4_layer_t *L, q4_batc
     }
 
     q4_gdn_batch_ctx_t gctx = { .m = m, .L = L, .ws = ws, .il = il, .B = B };
+    atomic_init(&gctx.next_head, 0);
     q4_pool_run(m->pool, gdn_batch_heads_worker, &gctx);
 
     void *sc = q4_dtype_needs_q8k(L->ssm_out.dtype) ? (void *)ws->q8k : (void *)ws->q80;
@@ -1805,10 +1826,11 @@ typedef struct {
     int               pos0;
     int               n_dense;
     float             scale;
+    _Alignas(128) atomic_int next_idx;
 } q4_qsa_batch_ctx_t;
 
 static void qsa_batch_dense_worker(int tid, int n_threads, void *arg) {
-    const q4_qsa_batch_ctx_t *c = (const q4_qsa_batch_ctx_t *)arg;
+    q4_qsa_batch_ctx_t *c = (q4_qsa_batch_ctx_t *)arg;
     const q4_model_t   *m  = c->m;
     const q4_hparams_t *hp = &m->hp;
     const int n_heads  = (int)hp->n_heads;
@@ -1819,60 +1841,74 @@ static void qsa_batch_dense_worker(int tid, int n_threads, void *arg) {
     const uint16_t *v_cache = m->v_cache[c->il];
 
     const int total = c->n_dense * n_heads;
-    int t0 = (total * tid) / n_threads;
-    int t1 = (total * (tid + 1)) / n_threads;
+    const int dynamic = (n_threads > 4);
+    const int step = (total > 128) ? 4 : 1;
 
-    for (int idx = t0; idx < t1; idx++) {
-        int b = idx / n_heads;
-        int h = idx % n_heads;
-        int pos = c->pos0 + b;
-        int kvh = h / kv_group;
+    for (;;) {
+        int t0, t1;
+        if (dynamic) {
+            t0 = atomic_fetch_add_explicit(&c->next_idx, step, memory_order_relaxed);
+            if (t0 >= total) break;
+            t1 = t0 + step;
+            if (t1 > total) t1 = total;
+        } else {
+            t0 = (total * tid) / n_threads;
+            t1 = (total * (tid + 1)) / n_threads;
+        }
 
-        const float *qh = c->ws->q_buf    + ((size_t)b * n_heads + h) * hd;
-        const float *gh = c->ws->gate_buf + ((size_t)b * n_heads + h) * hd;
-        float *oh       = c->ws->attn_out + ((size_t)b * n_heads + h) * hd;
-        memset(oh, 0, (size_t)hd * sizeof(float));
+        for (int idx = t0; idx < t1; idx++) {
+            int b = idx / n_heads;
+            int h = idx % n_heads;
+            int pos = c->pos0 + b;
+            int kvh = h / kv_group;
 
-        float max_s = -INFINITY;
-        float sum_exp = 0.0f;
+            const float *qh = c->ws->q_buf    + ((size_t)b * n_heads + h) * hd;
+            const float *gh = c->ws->gate_buf + ((size_t)b * n_heads + h) * hd;
+            float *oh       = c->ws->attn_out + ((size_t)b * n_heads + h) * hd;
+            memset(oh, 0, (size_t)hd * sizeof(float));
 
-        for (int cell = 0; cell <= pos; cell++) {
-            const uint16_t *kc = k_cache + ((size_t)cell * n_kv + kvh) * hd;
-            const uint16_t *vc = v_cache + ((size_t)cell * n_kv + kvh) * hd;
+            float max_s = -INFINITY;
+            float sum_exp = 0.0f;
 
-            float score = q4_vec_dot_f16(hd, kc, qh) * c->scale;
-            if (score > max_s) {
-                float rescale = (max_s == -INFINITY) ? 0.0f : expf(max_s - score);
-                sum_exp = sum_exp * rescale + 1.0f;
-                max_s = score;
-                float32x4_t vr = vdupq_n_f32(rescale);
-                int j = 0;
-                for (; j + 7 < hd; j += 8) {
-                    float16x8_t vh16 = vld1q_f16((const __fp16 *)(vc + j));
-                    vst1q_f32(oh + j + 0, vfmaq_f32(vcvt_f32_f16(vget_low_f16(vh16)),  vld1q_f32(oh + j + 0), vr));
-                    vst1q_f32(oh + j + 4, vfmaq_f32(vcvt_f32_f16(vget_high_f16(vh16)), vld1q_f32(oh + j + 4), vr));
+            for (int cell = 0; cell <= pos; cell++) {
+                const uint16_t *kc = k_cache + ((size_t)cell * n_kv + kvh) * hd;
+                const uint16_t *vc = v_cache + ((size_t)cell * n_kv + kvh) * hd;
+
+                float score = q4_vec_dot_f16(hd, kc, qh) * c->scale;
+                if (score > max_s) {
+                    float rescale = (max_s == -INFINITY) ? 0.0f : expf(max_s - score);
+                    sum_exp = sum_exp * rescale + 1.0f;
+                    max_s = score;
+                    float32x4_t vr = vdupq_n_f32(rescale);
+                    int j = 0;
+                    for (; j + 7 < hd; j += 8) {
+                        float16x8_t vh16 = vld1q_f16((const __fp16 *)(vc + j));
+                        vst1q_f32(oh + j + 0, vfmaq_f32(vcvt_f32_f16(vget_low_f16(vh16)),  vld1q_f32(oh + j + 0), vr));
+                        vst1q_f32(oh + j + 4, vfmaq_f32(vcvt_f32_f16(vget_high_f16(vh16)), vld1q_f32(oh + j + 4), vr));
+                    }
+                    for (; j < hd; j++) oh[j] = oh[j] * rescale + q4_fp16_to_fp32(vc[j]);
+                } else {
+                    float p = expf(score - max_s);
+                    sum_exp += p;
+                    float32x4_t vp = vdupq_n_f32(p);
+                    int j = 0;
+                    for (; j + 7 < hd; j += 8) {
+                        float16x8_t vh16 = vld1q_f16((const __fp16 *)(vc + j));
+                        vst1q_f32(oh + j + 0, vfmaq_f32(vld1q_f32(oh + j + 0), vcvt_f32_f16(vget_low_f16(vh16)),  vp));
+                        vst1q_f32(oh + j + 4, vfmaq_f32(vld1q_f32(oh + j + 4), vcvt_f32_f16(vget_high_f16(vh16)), vp));
+                    }
+                    for (; j < hd; j++) oh[j] += p * q4_fp16_to_fp32(vc[j]);
                 }
-                for (; j < hd; j++) oh[j] = oh[j] * rescale + q4_fp16_to_fp32(vc[j]);
-            } else {
-                float p = expf(score - max_s);
-                sum_exp += p;
-                float32x4_t vp = vdupq_n_f32(p);
-                int j = 0;
-                for (; j + 7 < hd; j += 8) {
-                    float16x8_t vh16 = vld1q_f16((const __fp16 *)(vc + j));
-                    vst1q_f32(oh + j + 0, vfmaq_f32(vld1q_f32(oh + j + 0), vcvt_f32_f16(vget_low_f16(vh16)),  vp));
-                    vst1q_f32(oh + j + 4, vfmaq_f32(vld1q_f32(oh + j + 4), vcvt_f32_f16(vget_high_f16(vh16)), vp));
-                }
-                for (; j < hd; j++) oh[j] += p * q4_fp16_to_fp32(vc[j]);
             }
+            float inv = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+            float32x4_t vinv = vdupq_n_f32(inv);
+            int j = 0;
+            for (; j + 3 < hd; j += 4) {
+                vst1q_f32(oh + j, vmulq_f32(vmulq_f32(vld1q_f32(oh + j), vinv), q4_neon_sigmoid(vld1q_f32(gh + j))));
+            }
+            for (; j < hd; j++) oh[j] = (oh[j] * inv) * fast_sigmoid(gh[j]);
         }
-        float inv = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-        float32x4_t vinv = vdupq_n_f32(inv);
-        int j = 0;
-        for (; j + 3 < hd; j += 4) {
-            vst1q_f32(oh + j, vmulq_f32(vmulq_f32(vld1q_f32(oh + j), vinv), q4_neon_sigmoid(vld1q_f32(gh + j))));
-        }
-        for (; j < hd; j++) oh[j] = (oh[j] * inv) * fast_sigmoid(gh[j]);
+        if (!dynamic) break;
     }
 }
 
@@ -1966,6 +2002,7 @@ static void run_qsa_attention_batch(q4_model_t *m, const q4_layer_t *L, q4_batch
     const float scale = 1.0f / sqrtf((float)hd);
     if (n_dense > 0) {
         q4_qsa_batch_ctx_t actx = { .m = m, .ws = ws, .il = il, .pos0 = pos0, .n_dense = n_dense, .scale = scale };
+        atomic_init(&actx.next_idx, 0);
         q4_pool_run(m->pool, qsa_batch_dense_worker, &actx);
     }
 
@@ -2015,6 +2052,7 @@ static void run_qsa_attention_batch(q4_model_t *m, const q4_layer_t *L, q4_batch
             memcpy(m->q_buf,    ws->q_buf    + (size_t)b * n_heads * hd, (size_t)n_heads * hd * sizeof(float));
             memcpy(m->gate_buf, ws->gate_buf + (size_t)b * n_heads * hd, (size_t)n_heads * hd * sizeof(float));
             q4_qsa_ctx_t actx = { .m = m, .il = il, .n_sel = n_sel, .sel_cells = m->sel_cells, .scale = scale };
+            atomic_init(&actx.next_head, 0);
             q4_pool_run(m->pool, qsa_heads_worker, &actx);
             memcpy(ws->attn_out + (size_t)b * n_heads * hd, m->attn_out_buf, (size_t)n_heads * hd * sizeof(float));
         }
@@ -2354,11 +2392,18 @@ float *q4_prefill(q4_model_t *m, const int32_t *tokens, int n_tokens) {
         }
     }
 
+    /* Phase-Aware Hybrid Scheduling: wake E-Core helpers for compute-bound Batched Prefill! */
+    const int use_hybrid_pf = (n_tokens >= 4 && m->prefill_threads > m->decode_threads);
+    if (use_hybrid_pf) {
+        q4_pool_set_active(m->pool, m->prefill_threads);
+    }
+
     int chunk_max = (n_tokens < Q4_PREFILL_CHUNK) ? n_tokens : Q4_PREFILL_CHUNK;
     q4_batch_ws_t ws;
     if (batch_ws_alloc(m, chunk_max, &ws) != 0) {
         /* Fallback to token-by-token if out of memory */
         batch_ws_free(&ws);
+        if (use_hybrid_pf) q4_pool_set_active(m->pool, m->decode_threads);
         float *res = NULL;
         for (int i = 0; i < n_tokens; i++) {
             int is_last = (i == n_tokens - 1);
@@ -2380,6 +2425,10 @@ float *q4_prefill(q4_model_t *m, const int32_t *tokens, int n_tokens) {
 
     batch_ws_free(&ws);
     free(batch_ple);
+    /* Return immediately to low-latency P-Core cluster for Decode (E-Cores sleep at 0% CPU) */
+    if (use_hybrid_pf) {
+        q4_pool_set_active(m->pool, m->decode_threads);
+    }
     return res;
 }
 

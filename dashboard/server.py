@@ -42,12 +42,13 @@ def detect_hardware():
 
 
 class Qwen4Engine:
-    def __init__(self, binary, model_path, engram_path, ctx=4096, threads=4, engine_tag="v1.1.0", pin_non_experts=False, pin_experts_gb=0.0, expert_prefetch=True):
+    def __init__(self, binary, model_path, engram_path, ctx=4096, threads=4, prefill_threads=0, engine_tag="v1.2.0", pin_non_experts=False, pin_experts_gb=0.0, expert_prefetch=True):
         self.binary = binary
         self.model_path = model_path
         self.engram_path = engram_path
         self.ctx = ctx
         self.threads = threads
+        self.prefill_threads = max(threads, int(prefill_threads)) if prefill_threads else threads
         self.engine_tag = engine_tag
         self.pin_non_experts = bool(pin_non_experts)
         self.pin_experts_gb = float(pin_experts_gb)
@@ -67,6 +68,7 @@ class Qwen4Engine:
             "--engram", self.engram_path,
             "--ctx", str(self.ctx),
             "-t", str(self.threads),
+            "--prefill-threads", str(self.prefill_threads),
             "--serve",
         ]
         if self.pin_non_experts:
@@ -92,9 +94,10 @@ class Qwen4Engine:
         self.ready_info = info
         self.ctx_used = 0
         self.last_rss = float(info.get("rss_gib", 0.0))
-        print(f"[server] Engine ready! load={info['load_ms']:.0f}ms pin={self.pin_non_experts} exp_pin={self.pin_experts_gb:.1f}G RSS={self.last_rss:.2f} GiB", flush=True)
+        self.prefill_threads = int(info.get("prefill_threads", self.prefill_threads))
+        print(f"[server] Engine ready! load={info['load_ms']:.0f}ms threads={self.threads}d/{self.prefill_threads}p pin={self.pin_non_experts} exp_pin={self.pin_experts_gb:.1f}G RSS={self.last_rss:.2f} GiB", flush=True)
 
-    def reconfigure(self, pin_non_experts=None, pin_experts_gb=None, engine_tag=None):
+    def reconfigure(self, pin_non_experts=None, pin_experts_gb=None, threads=None, prefill_threads=None, engine_tag=None):
         with self.lock:
             if self.busy:
                 return False, "Engine is currently generating"
@@ -102,6 +105,12 @@ class Qwen4Engine:
                 self.pin_non_experts = bool(pin_non_experts)
             if pin_experts_gb is not None:
                 self.pin_experts_gb = max(0.0, float(pin_experts_gb))
+            if threads is not None:
+                self.threads = max(1, min(16, int(threads)))
+            if prefill_threads is not None:
+                self.prefill_threads = max(self.threads, min(16, int(prefill_threads)))
+            elif self.prefill_threads < self.threads:
+                self.prefill_threads = self.threads
             if engine_tag is not None:
                 self.engine_tag = str(engine_tag)
             self.close()
@@ -242,6 +251,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "engine": {
                     **ENGINE.ready_info,
                     "tag": ENGINE.engine_tag,
+                    "threads": ENGINE.threads,
+                    "prefill_threads": ENGINE.prefill_threads,
                     "pin_experts_gb": ENGINE.pin_experts_gb,
                     "busy": ENGINE.busy,
                     "ctx_used": ENGINE.ctx_used,
@@ -275,12 +286,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             req = self.read_json_body()
             pin = req.get("pin_non_experts", ENGINE.pin_non_experts)
             exp_gb = req.get("pin_experts_gb", ENGINE.pin_experts_gb)
+            threads = req.get("threads", ENGINE.threads)
+            pf_threads = req.get("prefill_threads", ENGINE.prefill_threads)
             tag = req.get("tag")
-            ok, res = ENGINE.reconfigure(pin_non_experts=pin, pin_experts_gb=exp_gb, engine_tag=tag)
+            ok, res = ENGINE.reconfigure(pin_non_experts=pin, pin_experts_gb=exp_gb, threads=threads, prefill_threads=pf_threads, engine_tag=tag)
             if not ok:
                 self.send_json({"error": res}, status=409)
                 return
-            self.send_json({"ok": True, "engine": {**res, "tag": ENGINE.engine_tag, "pin_experts_gb": ENGINE.pin_experts_gb}})
+            self.send_json({"ok": True, "engine": {**res, "tag": ENGINE.engine_tag, "threads": ENGINE.threads, "prefill_threads": ENGINE.prefill_threads, "pin_experts_gb": ENGINE.pin_experts_gb}})
             return
 
         if parsed.path == "/api/benchmarks/save":
@@ -364,18 +377,27 @@ def main():
     ap.add_argument("--engram", default=os.path.join(ROOT_DIR, "weights", "model.engram"))
     ap.add_argument("--binary", default=os.path.join(ROOT_DIR, "qwen4"))
     ap.add_argument("--ctx", type=int, default=4096)
-    ap.add_argument("--threads", type=int, default=0, help="Worker threads (0 = auto-detect Apple Silicon P-Cores)")
-    ap.add_argument("--tag", default="v1.1.0", help="Engine version label for benchmark tracking")
+    ap.add_argument("--threads", type=int, default=0, help="Decode worker threads (0 = auto-detect Apple Silicon P-Cores)")
+    ap.add_argument("--prefill-threads", type=int, default=0, help="Batched prefill threads (0 = auto hybrid P+E cores)")
+    ap.add_argument("--tag", default="v1.2.0", help="Engine version label for benchmark tracking")
     ap.add_argument("--pin-non-experts", action="store_true", help="Pin ~1.66 GiB always-active non-expert weights in anonymous RAM")
     ap.add_argument("--pin-experts-gb", type=float, default=0.0, help="Pin up to N GiB of 3D routed-expert layers (0..K-1) in anonymous RAM")
     ap.add_argument("--no-expert-prefetch", action="store_true", help="Disable post-router MADV_WILLNEED expert prefetching")
     args = ap.parse_args()
 
     HARDWARE = detect_hardware()
-    threads = args.threads if args.threads > 0 else max(1, HARDWARE.get("p_cores", 4))
+    p_cores = max(1, HARDWARE.get("p_cores", 4))
+    e_cores = max(0, HARDWARE.get("e_cores", 0))
+    threads = args.threads if args.threads > 0 else p_cores
+    if args.prefill_threads > 0:
+        prefill_threads = args.prefill_threads
+    elif e_cores > 0:
+        prefill_threads = max(threads, min(16, p_cores + e_cores))
+    else:
+        prefill_threads = threads
     ENGINE = Qwen4Engine(
         args.binary, args.model, args.engram,
-        ctx=args.ctx, threads=threads, engine_tag=args.tag,
+        ctx=args.ctx, threads=threads, prefill_threads=prefill_threads, engine_tag=args.tag,
         pin_non_experts=args.pin_non_experts,
         pin_experts_gb=args.pin_experts_gb,
         expert_prefetch=(not args.no_expert_prefetch),

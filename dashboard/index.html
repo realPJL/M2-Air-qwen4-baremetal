@@ -290,7 +290,7 @@
   </div>
   <div class="tag-box">
     <span>Run Tag:</span>
-    <input id="runTagInput" type="text" value="v1.1.0" title="Label for saved benchmarks (e.g. v1.1.0, v1.1.0-exp2g)">
+    <input id="runTagInput" type="text" value="v1.2.0" title="Label for saved benchmarks (e.g. v1.2.0, v1.2-2g-4d8p)">
   </div>
 </header>
 
@@ -380,6 +380,14 @@
             <option value="1">Exp Pin: 1G (5L)</option>
             <option value="2">Exp Pin: 2G (10L)</option>
             <option value="3">Exp Pin: 3G (15L)</option>
+          </select>
+          <select class="tiny-btn" id="selThreads" title="Phase-aware thread profile: P-Cores for low-latency Decode, Hybrid P+E for Batched Prefill" style="background:var(--panel-2);">
+            <option value="4:8">Hybrid: 4P Dec / 8T PF</option>
+            <option value="4:7">Hybrid: 4P Dec / 7T PF</option>
+            <option value="4:4">P-Only: 4P / 4P</option>
+            <option value="6:6">Uniform: 6T (4P+2E)</option>
+            <option value="7:7">Uniform: 7T (4P+3E)</option>
+            <option value="8:8">Uniform: 8T (4P+4E)</option>
           </select>
         </div>
       </div>
@@ -638,6 +646,15 @@ function drawChart(series, baselineSeries) {
   ctx.fillText(`Token #${maxX}`, W - 62, H - 5);
 }
 
+function describeThreads(decT, pfT, hw) {
+  const pc = (hw && hw.p_cores) ? hw.p_cores : 4;
+  const d = decT || pc;
+  const p = pfT || d;
+  const fmt = (n) => (n <= pc ? `${n} P-Cores` : `${pc}P+${n - pc}E (${n}t)`);
+  if (p > d) return `${fmt(d)} Decode / ${fmt(p)} Prefill`;
+  return fmt(d);
+}
+
 function updateEvaluation(run) {
   if (!run || !run.stats) return;
   const s = run.stats;
@@ -646,6 +663,11 @@ function updateEvaluation(run) {
   const hidePct = tokMs > 0 ? Math.max(0, Math.min(99.9, (1 - (engPerTok / tokMs)) * 100)) : 99.0;
   const stopTxt = s.stop_reason === "eos" ? "Natural end (EOS)" :
                   s.stop_reason === "length" ? `Token limit reached (${s.gen_tokens} tok)` : s.stop_reason;
+  const thrDesc = describeThreads(
+    (run.params && run.params.threads) || serverInfo.engine.threads,
+    (run.params && run.params.prefill_threads) || serverInfo.engine.prefill_threads,
+    serverInfo.hardware
+  );
 
   $("evalTag").textContent = `${run.label} · ${run.preset_id}`;
   const bullets = [
@@ -653,7 +675,7 @@ function updateEvaluation(run) {
     `<strong>Prefill &amp; TTFT:</strong> ${s.prefill_tps.toFixed(1)} tok/s (${s.prompt_tokens} prompt tokens, TTFT ${(s.ttft_ms/1000).toFixed(2)}s)`,
     `<strong>Memory Efficiency:</strong> Only ${s.rss_gib.toFixed(2)} GiB RSS out of ${serverInfo.hardware.ram_gb} GB RAM – 10.73 GiB Engram fully streamed from SSD via F_NOCACHE (0 swap!)`,
     `<strong>Engram Prefetching:</strong> ${s.engram_wait_ms.toFixed(1)} ms total wait across ${s.engram_reads} SSD reads (${engPerTok.toFixed(2)} ms/tok → ~${hidePct.toFixed(1)}% hidden behind Layer-0 compute)`,
-    `<strong>CPU Utilization:</strong> Avg ${s.cpu_pct.toFixed(1)}% total on ${serverInfo.hardware.chip} (${serverInfo.engine.threads} P-Cores active)`
+    `<strong>CPU Utilization:</strong> Avg ${s.cpu_pct.toFixed(1)}% total on ${serverInfo.hardware.chip} (${thrDesc})`
   ];
 
   if (s.majflt != null) {
@@ -693,7 +715,7 @@ function buildMarkdownReport(run) {
     `| **RAM Footprint (RSS)** | **${s.rss_gib.toFixed(2)} GiB** / ${hw.ram_gb} GB |`,
     `| **Engram SSD Wait** | **${s.engram_wait_ms.toFixed(1)} ms** (${s.engram_reads} reads, ${engPerTok.toFixed(2)} ms/tok) |`,
     ...(s.majflt != null ? [`| **Major Page Faults (mmap)** | **${s.majflt}** (${((s.majflt) / Math.max(1, s.gen_tokens + s.prompt_tokens)).toFixed(1)}/tok) |`] : []),
-    `| **CPU Utilization** | **${s.cpu_pct.toFixed(1)}%** (4 P-Cores) |`,
+    `| **CPU Utilization** | **${s.cpu_pct.toFixed(1)}%** (${describeThreads((run.params && run.params.threads) || serverInfo.engine.threads, (run.params && run.params.prefill_threads) || serverInfo.engine.prefill_threads, hw)}) |`,
   ];
   return lines.join("\n");
 }
@@ -903,6 +925,19 @@ async function loadInfo() {
   selExp.value = String(Math.min(3, Math.max(0, curExpOpt)));
   selExp.style.borderColor = curExpOpt > 0 ? "var(--purple)" : "var(--border)";
   selExp.style.color = curExpOpt > 0 ? "var(--purple)" : "var(--muted)";
+  const selThr = $("selThreads");
+  const curDecT = eng.threads || hw.p_cores || 4;
+  const curPfT  = eng.prefill_threads || curDecT;
+  const curVal  = `${curDecT}:${curPfT}`;
+  if (![...selThr.options].some(o => o.value === curVal)) {
+    const opt = document.createElement("option");
+    opt.value = curVal;
+    opt.textContent = curPfT > curDecT ? `Hybrid: ${curDecT}d / ${curPfT}p` : `Threads: ${curDecT}t`;
+    selThr.appendChild(opt);
+  }
+  selThr.value = curVal;
+  selThr.style.borderColor = (curPfT > (hw.p_cores || 4)) ? "var(--accent)" : "var(--border)";
+  selThr.style.color = (curPfT > (hw.p_cores || 4)) ? "var(--accent)" : "var(--muted)";
   updateMemoryBar(eng.rss_gib || 0, null);
   setStatus(`Ready · ${eng.tag}`, false);
 }
@@ -1018,7 +1053,7 @@ async function runPrompt(prompt, opts = {}) {
             preset_id: opts.preset_id || "custom",
             prompt,
             output: fullText,
-            params,
+            params: { ...params, threads: serverInfo.engine.threads, prefill_threads: serverInfo.engine.prefill_threads, pin_experts_gb: serverInfo.engine.pin_experts_gb },
             stats: ev,
             tps_series: [...liveSeries]
           };
@@ -1101,29 +1136,40 @@ $("btnSaveLatest").onclick = () => {
   if (!latestRun) return;
   saveRun(latestRun, $("btnSaveLatest"));
 };
-async function reconfigurePin(nextPin, nextExpGb) {
+function parseThreadSel() {
+  const parts = String($("selThreads").value || "4:8").split(":");
+  const d = Math.max(1, parseInt(parts[0], 10) || 4);
+  const p = Math.max(d, parseInt(parts[1], 10) || d);
+  return { decT: d, pfT: p };
+}
+async function reconfigureEngine(nextPin, nextExpGb, nextDecT, nextPfT) {
   if (isGenerating || !serverInfo) return;
-  const tagParts = ["v1.1"];
-  if (nextPin) tagParts.push("pin");
-  if (nextExpGb > 0) tagParts.push(`exp${nextExpGb}g`);
-  if (!nextPin && nextExpGb <= 0) tagParts.push("mmap");
+  const decT = nextDecT || serverInfo.engine.threads || 4;
+  const pfT  = Math.max(decT, nextPfT || decT);
+  const tagParts = ["v1.2"];
+  if (nextExpGb > 0) tagParts.push(`${nextExpGb}g`);
+  else if (nextPin) tagParts.push("pin");
+  else tagParts.push("mmap");
+  tagParts.push(pfT > decT ? `${decT}d${pfT}p` : `${decT}t`);
   const nextTag = tagParts.join("-");
 
   $("btnTogglePin").disabled = true;
   $("selPinExp").disabled = true;
+  $("selThreads").disabled = true;
   setStatus(`Reloading (${nextTag})...`, true);
   try {
     const res = await fetch("/api/engine/reconfigure", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pin_non_experts: nextPin, pin_experts_gb: nextExpGb, tag: nextTag })
+      body: JSON.stringify({ pin_non_experts: nextPin, pin_experts_gb: nextExpGb, threads: decT, prefill_threads: pfT, tag: nextTag })
     });
     if (res.ok) {
       await loadInfo();
       const eng = serverInfo.engine;
       const totPin = ((eng.pinned_gib || 0) + (eng.pinned_exp_gib || 0)).toFixed(2);
-      $("chatScroll").innerHTML = `<div class="empty-state" id="emptyState">Engine reloaded (<strong>${escapeHtml(nextTag)}</strong> · ${totPin} GiB pinned${eng.pinned_exp_layers ? `, ${eng.pinned_exp_layers} expert layers` : ""}). Ready to benchmark!</div>`;
-      showToast(`Reloaded: ${totPin} GiB pinned in RAM`);
+      const thrDesc = describeThreads(eng.threads, eng.prefill_threads, serverInfo.hardware);
+      $("chatScroll").innerHTML = `<div class="empty-state" id="emptyState">Engine reloaded (<strong>${escapeHtml(nextTag)}</strong> · ${escapeHtml(thrDesc)} · ${totPin} GiB pinned${eng.pinned_exp_layers ? `, ${eng.pinned_exp_layers} expert layers` : ""}). Ready to benchmark!</div>`;
+      showToast(`Reloaded: ${thrDesc} · ${totPin} GiB pinned`);
     } else {
       const err = await res.json();
       showToast(err.error || "Failed to reconfigure engine");
@@ -1131,16 +1177,24 @@ async function reconfigurePin(nextPin, nextExpGb) {
   } finally {
     $("btnTogglePin").disabled = false;
     $("selPinExp").disabled = false;
+    $("selThreads").disabled = false;
   }
 }
 $("btnTogglePin").onclick = () => {
   if (!serverInfo) return;
-  reconfigurePin(!serverInfo.engine.pin_non_experts, Number($("selPinExp").value || 0));
+  const { decT, pfT } = parseThreadSel();
+  reconfigureEngine(!serverInfo.engine.pin_non_experts, Number($("selPinExp").value || 0), decT, pfT);
 };
 $("selPinExp").onchange = () => {
   if (!serverInfo) return;
   const expG = Number($("selPinExp").value || 0);
-  reconfigurePin(serverInfo.engine.pin_non_experts || expG > 0, expG);
+  const { decT, pfT } = parseThreadSel();
+  reconfigureEngine(serverInfo.engine.pin_non_experts || expG > 0, expG, decT, pfT);
+};
+$("selThreads").onchange = () => {
+  if (!serverInfo) return;
+  const { decT, pfT } = parseThreadSel();
+  reconfigureEngine(serverInfo.engine.pin_non_experts, Number($("selPinExp").value || 0), decT, pfT);
 };
 
 (async () => {

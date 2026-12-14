@@ -3,6 +3,7 @@
 
 #include <arm_neon.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -1342,7 +1343,7 @@ float q4_vec_dot_f32(int k, const float * restrict w, const float * restrict x) 
 }
 
 /* ----------------------------------------------------------------------------
- * Parallel Matrix-Vector Dispatch over 4 P-Cores
+ * Parallel Matrix-Vector Dispatch (Static for <=4 P-Cores, Dynamic Work-Stealing for >4 Hybrid Cores)
  * ---------------------------------------------------------------------------- */
 
 typedef struct {
@@ -1354,18 +1355,14 @@ typedef struct {
     float                 *y;
     int                    N;
     int                    K;
+    int                    chunk_rows;
     size_t                 row_bytes;
+    _Alignas(128) atomic_int next_row;
 } q4_mv_ctx_t;
 
-static void mv_worker(int tid, int n_threads, void *arg) {
-    const q4_mv_ctx_t *c = (const q4_mv_ctx_t *)arg;
-    const int N = c->N;
+static inline void mv_run_range(const q4_mv_ctx_t *c, int r0, int r1) {
     const int K = c->K;
     const size_t rb = c->row_bytes;
-
-    /* Partition rows into balanced contiguous slices (keeps each thread's weight stream sequential) */
-    int r0 = (int)(((int64_t)N * tid) / n_threads);
-    int r1 = (int)(((int64_t)N * (tid + 1)) / n_threads);
     const uint8_t *wp = c->W + (size_t)r0 * rb;
     float *yp = c->y;
 
@@ -1394,6 +1391,29 @@ static void mv_worker(int tid, int n_threads, void *arg) {
             case Q4_DTYPE_F32:     yp[r] = q4_vec_dot_f32(K,     (const float *)wp,              c->x_f32);  break;
             default: break;
         }
+    }
+}
+
+static void mv_worker(int tid, int n_threads, void *arg) {
+    q4_mv_ctx_t *c = (q4_mv_ctx_t *)arg;
+    const int N = c->N;
+
+    if (n_threads <= 4) {
+        /* Homogeneous P-Core static partition (zero atomic overhead, sequential weight streams) */
+        int r0 = (int)(((int64_t)N * tid) / n_threads);
+        int r1 = (int)(((int64_t)N * (tid + 1)) / n_threads);
+        mv_run_range(c, r0, r1);
+        return;
+    }
+
+    /* Hybrid P+E Core dynamic chunk work-stealing (prevents slow E-Cores from stalling barriers!) */
+    const int chunk = c->chunk_rows;
+    for (;;) {
+        int r0 = atomic_fetch_add_explicit(&c->next_row, chunk, memory_order_relaxed);
+        if (r0 >= N) break;
+        int r1 = r0 + chunk;
+        if (r1 > N) r1 = N;
+        mv_run_range(c, r0, r1);
     }
 }
 
@@ -1473,16 +1493,18 @@ void q4_matvec_prequant(
     float * restrict y,
     int N, int K) {
     q4_mv_ctx_t ctx = {
-        .dtype     = dtype,
-        .W         = (const uint8_t *)W,
-        .x_f32     = x_f32,
-        .x_q8_0    = x_q8_0,
-        .x_q8_k    = x_q8_k,
-        .y         = y,
-        .N         = N,
-        .K         = K,
-        .row_bytes = q4_row_bytes(dtype, (uint64_t)K),
+        .dtype      = dtype,
+        .W          = (const uint8_t *)W,
+        .x_f32      = x_f32,
+        .x_q8_0     = x_q8_0,
+        .x_q8_k     = x_q8_k,
+        .y          = y,
+        .N          = N,
+        .K          = K,
+        .chunk_rows = (N >= 32768) ? 256 : ((N >= 2048) ? 64 : ((N >= 512) ? 32 : 16)),
+        .row_bytes  = q4_row_bytes(dtype, (uint64_t)K),
     };
+    atomic_init(&ctx.next_row, 0);
     /* Skip thread pool dispatch overhead for tiny matmuls (e.g. [64 x 2048]) */
     if (!pool || (int64_t)N * K < 131072) {
         mv_worker(0, 1, &ctx);
@@ -2150,21 +2172,18 @@ typedef struct {
     int                    N;
     int                    K;
     int                    y_stride;
+    int                    chunk_rows;
     size_t                 row_bytes;
+    _Alignas(128) atomic_int next_row;
 } q4_mm_ctx_t;
 
-static void mm_worker(int tid, int n_threads, void *arg) {
-    const q4_mm_ctx_t *c = (const q4_mm_ctx_t *)arg;
+static inline void mm_run_range(const q4_mm_ctx_t *c, int r0, int r1) {
     const int B  = c->B;
-    const int N  = c->N;
     const int K  = c->K;
     const int ys = c->y_stride;
     const size_t rb   = c->row_bytes;
     const size_t nb80 = (size_t)(K / QK8_0);
     const size_t nb8k = (size_t)(K / QK_K);
-
-    int r0 = (int)(((int64_t)N * tid) / n_threads);
-    int r1 = (int)(((int64_t)N * (tid + 1)) / n_threads);
     const int b4_end = B & ~3;
 
     int r = r0;
@@ -2251,6 +2270,27 @@ static void mm_worker(int tid, int n_threads, void *arg) {
     }
 }
 
+static void mm_worker(int tid, int n_threads, void *arg) {
+    q4_mm_ctx_t *c = (q4_mm_ctx_t *)arg;
+    const int N = c->N;
+
+    if (n_threads <= 4) {
+        int r0 = (int)(((int64_t)N * tid) / n_threads);
+        int r1 = (int)(((int64_t)N * (tid + 1)) / n_threads);
+        mm_run_range(c, r0, r1);
+        return;
+    }
+
+    const int chunk = c->chunk_rows;
+    for (;;) {
+        int r0 = atomic_fetch_add_explicit(&c->next_row, chunk, memory_order_relaxed);
+        if (r0 >= N) break;
+        int r1 = r0 + chunk;
+        if (r1 > N) r1 = N;
+        mm_run_range(c, r0, r1);
+    }
+}
+
 void q4_matmul_prequant(
     q4_pool_t *pool,
     q4_dtype_t dtype,
@@ -2266,18 +2306,20 @@ void q4_matmul_prequant(
         return;
     }
     q4_mm_ctx_t ctx = {
-        .dtype     = dtype,
-        .W         = (const uint8_t *)W,
-        .X_f32     = X_f32,
-        .X_q8_0    = X_q8_0,
-        .X_q8_k    = X_q8_k,
-        .Y         = Y,
-        .B         = B,
-        .N         = N,
-        .K         = K,
-        .y_stride  = y_stride,
-        .row_bytes = q4_row_bytes(dtype, (uint64_t)K),
+        .dtype      = dtype,
+        .W          = (const uint8_t *)W,
+        .X_f32      = X_f32,
+        .X_q8_0     = X_q8_0,
+        .X_q8_k     = X_q8_k,
+        .Y          = Y,
+        .B          = B,
+        .N          = N,
+        .K          = K,
+        .y_stride   = y_stride,
+        .chunk_rows = (N >= 4096) ? 32 : ((N >= 256) ? 16 : 8),
+        .row_bytes  = q4_row_bytes(dtype, (uint64_t)K),
     };
+    atomic_init(&ctx.next_row, 0);
     if (!pool || (int64_t)B * N * K < 131072) {
         mm_worker(0, 1, &ctx);
     } else {

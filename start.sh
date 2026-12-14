@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
 echo "============================================================"
-echo "  qwen4-baremetal v1.1.0 — Bare-Metal C11 / ARM64 NEON"
+echo "  qwen4-baremetal v1.2.0 — Bare-Metal C11 / ARM64 NEON"
 echo "============================================================"
 
 # 1. Verify platform & compiler
@@ -51,26 +51,43 @@ else
     echo "[2/3] Found weights/model.q4bin and weights/model.engram."
 fi
 
-# 4. Auto-detect P-Cores & launch Dashboard UI
+# 4. Auto-detect Apple Silicon P+E cores & unified RAM, then launch Dashboard UI
 P_CORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 4)"
-if [[ -z "$P_CORES" || "$P_CORES" -lt 1 ]]; then
-    P_CORES=4
-fi
+E_CORES="$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 0)"
+MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)"
+MEM_GB=$(( MEM_BYTES / 1073741824 ))
+
+if [[ -z "$P_CORES" || "$P_CORES" -lt 1 ]]; then P_CORES=4; fi
+if [[ -z "$E_CORES" ]]; then E_CORES=0; fi
+PF_THREADS=$(( P_CORES + E_CORES ))
+if [[ "$PF_THREADS" -gt 16 ]]; then PF_THREADS=16; fi
+if [[ "$PF_THREADS" -lt "$P_CORES" ]]; then PF_THREADS=$P_CORES; fi
 
 EXTRA_ARGS=()
 PIN_MODE=1
+HAS_EXP_PIN=0
+HAS_PF_THREADS=0
 for arg in "$@"; do
     if [[ "$arg" == "--no-pin" ]]; then
         PIN_MODE=0
     else
+        if [[ "$arg" == "--pin-experts-gb" ]]; then HAS_EXP_PIN=1; fi
+        if [[ "$arg" == "--prefill-threads" ]]; then HAS_PF_THREADS=1; fi
         EXTRA_ARGS+=("$arg")
     fi
 done
 
 if [[ "$PIN_MODE" -eq 1 ]]; then
     EXTRA_ARGS+=("--pin-non-experts")
+    if [[ "$HAS_EXP_PIN" -eq 0 && "$MEM_GB" -ge 16 ]]; then
+        EXTRA_ARGS+=("--pin-experts-gb" "2")
+    fi
 fi
 
-echo "[3/3] Starting Live Dashboard on http://127.0.0.1:8420 (threads=$P_CORES, pin=$PIN_MODE)..."
+if [[ "$HAS_PF_THREADS" -eq 0 ]]; then
+    EXTRA_ARGS+=("--prefill-threads" "$PF_THREADS")
+fi
+
+echo "[3/3] Starting Live Dashboard on http://127.0.0.1:8420 (decode=${P_CORES}P, prefill=${PF_THREADS}T P+E, RAM=${MEM_GB}GB, pin=${PIN_MODE})..."
 echo "      Press Ctrl+C to stop."
-exec python3 dashboard/server.py --tag v1.1.0 --threads "$P_CORES" "${EXTRA_ARGS[@]}"
+exec python3 dashboard/server.py --tag v1.2.0 --threads "$P_CORES" "${EXTRA_ARGS[@]}"

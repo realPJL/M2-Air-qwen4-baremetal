@@ -381,7 +381,6 @@ static int test_synthetic_end_to_end(void) {
            max_pf_diff, max_dec_diff, (max_pf_diff < 1e-3f && max_dec_diff < 1e-3f && next_tok_b == next_tok_s) ? "OK" : "FAIL");
     CHECK(max_pf_diff < 1e-3f && max_dec_diff < 1e-3f && next_tok_b == next_tok_s,
           "Batched prefill parity mismatch pf=%.6f dec=%.6f tok %d vs %d", max_pf_diff, max_dec_diff, next_tok_b, next_tok_s);
-    free(ref_dec_batch);
 
     /* Verify --pin-non-experts + --pin-experts-gb produces bit-exact identical logits */
     q4_model_free(m);
@@ -402,8 +401,71 @@ static int test_synthetic_end_to_end(void) {
     printf("  --pin-non-experts + --pin-experts-gb (%zu + %zu B, %d exp layers): max_logit_diff=%.7f  %s\n",
            mp->pinned_bytes, mp->pinned_exp_bytes, mp->pinned_exp_layers, max_pin_diff, (max_pin_diff < 1e-4f) ? "OK" : "FAIL");
     CHECK(max_pin_diff < 1e-4f, "pin_non_experts/experts logit mismatch %.6f", max_pin_diff);
-    free(ref_batch);
     q4_model_free(mp);
+
+    /* Verify Hybrid P+E Dynamic Work-Stealing (6 and 8 threads) matches 4-thread static reference! */
+    const int hybrid_ts[2] = { 6, 8 };
+    for (int hi = 0; hi < 2; hi++) {
+        int nt = hybrid_ts[hi];
+        q4_model_t *mh = q4_model_load_ex(q4bin, engram, 64, nt, &pin_opts);
+        CHECK(mh != NULL, "hybrid %d-thread model load failed", nt);
+        float *h_pf = q4_prefill(mh, prompt, 20);
+        CHECK(h_pf != NULL, "hybrid %d-thread prefill failed", nt);
+        float max_h_pf = 0.0f;
+        for (uint32_t i = 0; i < vsz; i++) {
+            float d = fabsf(h_pf[i] - ref_batch[i]);
+            if (d > max_h_pf) max_h_pf = d;
+        }
+        int32_t h_tok = q4_sample(h_pf, (int)vsz, NULL, 0, &greedy);
+        float *h_dec = q4_forward_token(mh, h_tok, 1);
+        CHECK(h_dec != NULL, "hybrid %d-thread decode failed", nt);
+        float max_h_dec = 0.0f;
+        for (uint32_t i = 0; i < vsz; i++) {
+            float d = fabsf(h_dec[i] - ref_dec_batch[i]);
+            if (d > max_h_dec) max_h_dec = d;
+        }
+        printf("  Hybrid dynamic work-stealing (%d threads vs 4t ref): pf_diff=%.7f  dec_diff=%.7f  %s\n",
+               nt, max_h_pf, max_h_dec, (max_h_pf < 1e-4f && max_h_dec < 1e-4f && h_tok == next_tok_b) ? "OK" : "FAIL");
+        CHECK(max_h_pf < 1e-4f && max_h_dec < 1e-4f && h_tok == next_tok_b,
+              "hybrid %d-thread mismatch pf=%.6f dec=%.6f", nt, max_h_pf, max_h_dec);
+        q4_model_free(mh);
+    }
+
+    /* Verify Phase-Aware Hybrid Mode (4P Decode / 7T & 8T Batched Prefill) + clean phase switchback */
+    const int phase_pf_ts[2] = { 7, 8 };
+    for (int pi = 0; pi < 2; pi++) {
+        q4_load_opts_t hyb_opts = pin_opts;
+        hyb_opts.prefill_threads = phase_pf_ts[pi];
+        q4_model_t *mhyb = q4_model_load_ex(q4bin, engram, 64, 4, &hyb_opts);
+        CHECK(mhyb != NULL && mhyb->decode_threads == 4 && mhyb->prefill_threads == phase_pf_ts[pi],
+              "phase-aware 4d/%dp load failed", phase_pf_ts[pi]);
+        CHECK(q4_pool_nthreads(mhyb->pool) == 4, "pool should start at 4 decode threads");
+
+        float *hp_pf = q4_prefill(mhyb, prompt, 20);
+        CHECK(hp_pf != NULL && q4_pool_nthreads(mhyb->pool) == 4, "pool did not switch back to 4 after prefill");
+        float max_p_pf = 0.0f;
+        for (uint32_t i = 0; i < vsz; i++) {
+            float d = fabsf(hp_pf[i] - ref_batch[i]);
+            if (d > max_p_pf) max_p_pf = d;
+        }
+        int32_t hp_tok = q4_sample(hp_pf, (int)vsz, NULL, 0, &greedy);
+        float *hp_dec = q4_forward_token(mhyb, hp_tok, 1);
+        CHECK(hp_dec != NULL && q4_pool_nthreads(mhyb->pool) == 4, "phase-aware decode failed");
+        float max_p_dec = 0.0f;
+        for (uint32_t i = 0; i < vsz; i++) {
+            float d = fabsf(hp_dec[i] - ref_dec_batch[i]);
+            if (d > max_p_dec) max_p_dec = d;
+        }
+        printf("  Phase-aware hybrid (4P dec / %dT prefill): pf_diff=%.7f  dec_diff=%.7f  %s\n",
+               phase_pf_ts[pi], max_p_pf, max_p_dec,
+               (max_p_pf < 1e-4f && max_p_dec < 1e-4f && hp_tok == next_tok_b) ? "OK" : "FAIL");
+        CHECK(max_p_pf < 1e-4f && max_p_dec < 1e-4f && hp_tok == next_tok_b,
+              "phase-aware 4d/%dp mismatch pf=%.6f dec=%.6f", phase_pf_ts[pi], max_p_pf, max_p_dec);
+        q4_model_free(mhyb);
+    }
+
+    free(ref_dec_batch);
+    free(ref_batch);
     return 0;
 }
 

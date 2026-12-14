@@ -6,7 +6,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <time.h>
+
+static int detect_auto_prefill_threads(int decode_threads) {
+#ifdef __APPLE__
+    int p_cores = 0, e_cores = 0;
+    size_t sz = sizeof(int);
+    sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, NULL, 0);
+    sz = sizeof(int);
+    sysctlbyname("hw.perflevel1.physicalcpu", &e_cores, &sz, NULL, 0);
+    if (p_cores > 0 && e_cores > 0) {
+        /* Use all P-Cores + E-Cores for compute-bound Batched Prefill (e.g. 4P+4E = 8 on M2 Air) */
+        int pf = p_cores + e_cores;
+        if (pf > 16) pf = 16;
+        return (pf > decode_threads) ? pf : decode_threads;
+    }
+#endif
+    return decode_threads;
+}
 
 static volatile sig_atomic_t g_stop_gen = 0;
 
@@ -104,7 +124,8 @@ static void usage(const char *prog) {
         "  --serve         Persistent JSON-lines stdio mode for Dashboard UI\n"
         "  -n <tokens>     Max tokens to generate (default: 512)\n"
         "  --ctx <size>    Max KV cache context length (default: 4096)\n"
-        "  -t <threads>    Worker threads (default: 4 for M2 P-Cores)\n"
+        "  -t <threads>            Decode worker threads (default: 4 for Apple Silicon P-Cores)\n"
+        "  --prefill-threads <n>   Batched prefill threads (default: 0 = auto hybrid P+E cores)\n"
         "  --temp <f>      Temperature (default: 0.7; 0 = greedy)\n"
         "  --top-k <k>     Top-K (default: 20)\n"
         "  --top-p <p>     Top-P (default: 0.95)\n"
@@ -184,13 +205,13 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
     signal(SIGUSR1, handle_stop_signal);
 
     printf("{\"type\":\"ready\",\"layers\":%u,\"dim\":%u,\"hc\":%u,\"experts\":%u,"
-           "\"experts_used\":%u,\"vocab\":%u,\"threads\":%d,\"ctx\":%d,"
+           "\"experts_used\":%u,\"vocab\":%u,\"threads\":%d,\"prefill_threads\":%d,\"ctx\":%d,"
            "\"load_ms\":%.2f,\"rss_gib\":%.3f,\"pin_non_experts\":%d,"
            "\"pinned_gib\":%.3f,\"pinned_exp_gib\":%.3f,\"pinned_exp_layers\":%d,"
            "\"expert_prefetch\":%d,\"expert_madv_random\":%d}\n",
            m->hp.n_layers, m->hp.hidden_size, m->hp.hc_count,
            m->hp.n_experts, m->hp.n_experts_used, m->hp.vocab_size,
-           n_threads, max_ctx, load_ms, current_rss_gib(),
+           n_threads, m->prefill_threads, max_ctx, load_ms, current_rss_gib(),
            m->pin_non_experts, (double)m->pinned_bytes / (1024.0 * 1024.0 * 1024.0),
            (double)m->pinned_exp_bytes / (1024.0 * 1024.0 * 1024.0), m->pinned_exp_layers,
            m->expert_prefetch, m->expert_madv_random);
@@ -436,6 +457,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-n") && i + 1 < argc)        max_gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc)     max_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t") && i + 1 < argc)        n_threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--prefill-threads") && i + 1 < argc) load_opts.prefill_threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc)    sampler.temperature = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--top-k") && i + 1 < argc)   sampler.top_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--top-p") && i + 1 < argc)   sampler.top_p = (float)atof(argv[++i]);
@@ -456,9 +478,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (load_opts.prefill_threads <= 0) {
+        load_opts.prefill_threads = detect_auto_prefill_threads(n_threads);
+    }
+
     double t0 = now_sec();
-    fprintf(stderr, "Loading %s (ctx=%d, threads=%d, pin=%d, pin_exp=%.2fG, prefetch=%d, madv_random=%d)...\n",
-            model_path, max_ctx, n_threads,
+    fprintf(stderr, "Loading %s (ctx=%d, threads=%d, prefill_threads=%d, pin=%d, pin_exp=%.2fG, prefetch=%d, madv_random=%d)...\n",
+            model_path, max_ctx, n_threads, load_opts.prefill_threads,
             load_opts.pin_non_experts, load_opts.pin_experts_gb,
             load_opts.expert_prefetch, load_opts.expert_madv_random);
     q4_model_t *m = q4_model_load_ex(model_path, engram_path, max_ctx, n_threads, &load_opts);
