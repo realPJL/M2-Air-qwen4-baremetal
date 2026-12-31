@@ -31,6 +31,8 @@ Q4BIN_ALIGN       = 128
 Q4ENG_MAGIC       = 0x47453451  # "Q4EG"
 Q4ENG_VERSION     = 1
 Q4ENG_HEADER_SIZE = 4096
+Q4MTP_MAGIC       = 0x544D3451  # "Q4MT"
+Q4MTP_VERSION     = 1
 QTOK_MAGIC        = 0x4B4F5451  # "QTOK"
 
 Q4_MAX_LAYERS     = 64
@@ -103,10 +105,10 @@ def pack_hparams(hp):
         buf += struct.pack("<I", int(v))
     return bytes(buf)
 
-def pack_q4bin_header(n_tensors, tok_off, tok_sz, dir_off, dir_sz, data_off, file_sz, hp):
+def pack_q4bin_header(n_tensors, tok_off, tok_sz, dir_off, dir_sz, data_off, file_sz, hp, magic=Q4BIN_MAGIC, version=Q4BIN_VERSION):
     hdr = struct.pack(
         "<IIIIQQQQQQ",
-        Q4BIN_MAGIC, Q4BIN_VERSION, n_tensors, 0,
+        magic, version, n_tensors, 0,
         tok_off, tok_sz, dir_off, dir_sz, data_off, file_sz,
     )
     hdr += pack_hparams(hp)
@@ -686,6 +688,148 @@ def pack_engram(src, out_path, state_path, dry_run=False, chunk_mb=64):
 # Synthetic mini-model generator for instant end-to-end C engine testing
 # ---------------------------------------------------------------------------
 
+def pack_mtp(src, out_path, state_path, dry_run=False, max_range_mb=64):
+    print(f"[MTP] Parsing GGUF header for blk.40 MTP head ({format_bytes(src.size)})...")
+    meta, all_tensors, data_off = parse_gguf_header(src)
+    hp = extract_hparams(meta)
+
+    mtp_prefix = f"blk.{hp['n_layers']}."
+    tensors = [t for t in all_tensors if t["name"].startswith(mtp_prefix)]
+    if not tensors:
+        raise RuntimeError(f"No MTP tensors found with prefix '{mtp_prefix}'")
+
+    tensors.sort(key=lambda t: t["abs_offset"])
+    total_raw = sum(t["nbytes"] for t in tensors)
+    print(f"      Found {len(tensors)} MTP tensors ({mtp_prefix}*, {format_bytes(total_raw)})")
+
+    dir_offset = Q4BIN_HEADER_SIZE
+    dir_size = len(tensors) * 128
+    data_offset = align_up(dir_offset + dir_size)
+
+    cur_off = data_offset
+    dir_bytes = bytearray()
+    for t in tensors:
+        cur_off = align_up(cur_off)
+        t["dst_offset"] = cur_off
+        if len(t["dims"]) == 3:
+            row_b = (t["dims"][0] // t["blk_elems"]) * t["blk_bytes"]
+            raw_exp_b = row_b * t["dims"][1]
+            stride = align_up(raw_exp_b)
+            t["raw_exp_bytes"] = raw_exp_b
+            t["expert_stride"] = stride
+            t["dst_nbytes"] = stride * t["dims"][2]
+        else:
+            t["raw_exp_bytes"] = 0
+            t["expert_stride"] = 0
+            t["dst_nbytes"] = t["nbytes"]
+        dir_bytes += pack_tensor_entry(
+            t["name"], t["q4_type"], t["dims"],
+            t["dst_offset"], t["dst_nbytes"], t["expert_stride"]
+        )
+        cur_off += t["dst_nbytes"]
+
+    file_size = align_up(cur_off)
+    print(f"      Output {out_path}: {format_bytes(file_size)} ({file_size:,} bytes)")
+    if dry_run:
+        return
+
+    state = {}
+    if os.path.exists(state_path):
+        with open(state_path, "r") as f:
+            state = json.load(f)
+    done_set = set(state.get("mtp_done", []))
+
+    mode = "r+b" if os.path.exists(out_path) and done_set else "wb"
+    if mode == "wb":
+        done_set = set()
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    out_f = open(out_path, mode)
+    try:
+        hdr = pack_q4bin_header(
+            len(tensors), 0, 0, dir_offset, dir_size, data_offset, file_size, hp,
+            magic=Q4MTP_MAGIC, version=Q4MTP_VERSION,
+        )
+        out_f.seek(0); out_f.write(hdr)
+        out_f.seek(dir_offset); out_f.write(dir_bytes)
+        out_f.flush()
+
+        pending = [t for t in tensors if t["name"] not in done_set]
+        groups = []
+        max_chunk = max_range_mb * 1024 * 1024
+        for t in pending:
+            if groups:
+                prev_list = groups[-1]
+                last = prev_list[-1]
+                gap = t["abs_offset"] - (last["abs_offset"] + last["nbytes"])
+                grp_span = (t["abs_offset"] + t["nbytes"]) - prev_list[0]["abs_offset"]
+                if 0 <= gap <= 4096 and grp_span <= max_chunk:
+                    prev_list.append(t)
+                    continue
+            groups.append([t])
+
+        total_bytes = sum(t["nbytes"] for t in tensors)
+        completed_bytes = sum(t["nbytes"] for t in tensors if t["name"] in done_set)
+        t0 = time.time()
+        session_bytes = 0
+
+        for grp in groups:
+            r_start = grp[0]["abs_offset"]
+            r_end = grp[-1]["abs_offset"] + grp[-1]["nbytes"]
+            r_len = r_end - r_start
+
+            if len(grp) == 1 and grp[0]["nbytes"] > max_chunk:
+                t = grp[0]
+                assert t["expert_stride"] == t["raw_exp_bytes"] or t["expert_stride"] == 0
+                out_f.seek(t["dst_offset"])
+                def write_cb(chunk):
+                    nonlocal completed_bytes, session_bytes
+                    out_f.write(chunk)
+                    completed_bytes += len(chunk)
+                    session_bytes += len(chunk)
+                src.stream_range(r_start, r_len, write_cb)
+            else:
+                buf = bytearray()
+                src.stream_range(r_start, r_len, buf.extend)
+                for t in grp:
+                    rel = t["abs_offset"] - r_start
+                    payload = memoryview(buf)[rel:rel + t["nbytes"]]
+                    if t["expert_stride"] and t["expert_stride"] != t["raw_exp_bytes"]:
+                        pad_zeros = b"\x00" * (t["expert_stride"] - t["raw_exp_bytes"])
+                        out_f.seek(t["dst_offset"])
+                        re = t["raw_exp_bytes"]
+                        for e in range(t["dims"][2]):
+                            out_f.write(payload[e * re:(e + 1) * re])
+                            out_f.write(pad_zeros)
+                    else:
+                        out_f.seek(t["dst_offset"])
+                        out_f.write(payload)
+                    completed_bytes += t["nbytes"]
+                    session_bytes += t["nbytes"]
+
+            for t in grp:
+                done_set.add(t["name"])
+            out_f.flush()
+            state["mtp_done"] = sorted(done_set)
+            with open(state_path, "w") as sf:
+                json.dump(state, sf)
+
+            dt = max(time.time() - t0, 1e-3)
+            mbps = session_bytes / (1024 * 1024) / dt
+            pct = 100.0 * completed_bytes / total_bytes
+            sys.stdout.write(
+                f"\r      MTP: {pct:5.1f}% ({format_bytes(completed_bytes)} / {format_bytes(total_bytes)}) "
+                f"| {mbps:5.1f} MiB/s  "
+            )
+            sys.stdout.flush()
+
+        out_f.seek(file_size - 1)
+        out_f.write(b"\x00")
+        out_f.flush()
+        print("\n      MTP packed successfully!")
+    finally:
+        out_f.close()
+
+
 def generate_synthetic(out_dir):
     """Build a tiny, valid Qwen4-architecture .q4bin + .engram exercising ALL ops & quant types."""
     os.makedirs(out_dir, exist_ok=True)
@@ -903,18 +1047,90 @@ def generate_synthetic(out_dir):
         f.write(pack_engram_header(7, PLE_HEAD_DIM, row_bytes, n_rows, Q4ENG_HEADER_SIZE, eng_size))
         f.write(eng_data)
 
-    print(f"Generated synthetic model: {q4bin_path} ({format_bytes(file_size)}), {engram_path} ({format_bytes(eng_size)})")
+    # Build synthetic MTP head (blk.<L>.* matching real Qwen4-Exp blk.40.*)
+    mtp_path = os.path.join(out_dir, "synth.mtp")
+    mtp_defs = [
+        (f"blk.{L}.nextn.enorm.weight", 0, [H]),
+        (f"blk.{L}.nextn.hnorm.weight", 0, [HC_DIM]),
+        (f"blk.{L}.nextn.eh_proj.weight", 4, [2 * H, H]),
+        (f"blk.{L}.nextn.hc_head_norm.weight", 0, [HC_DIM]),
+        (f"blk.{L}.nextn.hc_head_down.weight", 4, [HC_DIM, HC_LR]),
+        (f"blk.{L}.nextn.hc_head_up.weight", 4, [HC_LR, HC_DIM]),
+        (f"blk.{L}.hc_attn_norm.weight", 0, [HC_DIM]),
+        (f"blk.{L}.hc_attn_down_inject.weight", 4, [HC_DIM, HC_LR + HC]),
+        (f"blk.{L}.hc_attn_up.weight", 4, [HC_LR, HC_DIM]),
+        (f"blk.{L}.hc_ffn_norm.weight", 0, [HC_DIM]),
+        (f"blk.{L}.hc_ffn_down_inject.weight", 4, [HC_DIM, HC_LR + HC]),
+        (f"blk.{L}.hc_ffn_up.weight", 4, [HC_LR, HC_DIM]),
+        (f"blk.{L}.attn_q.weight", 4, [H, N_HEADS * HEAD_DIM * 2]),
+        (f"blk.{L}.attn_k.weight", 4, [H, N_KV_HEADS * HEAD_DIM]),
+        (f"blk.{L}.attn_v.weight", 4, [H, N_KV_HEADS * HEAD_DIM]),
+        (f"blk.{L}.attn_output.weight", 4, [N_HEADS * HEAD_DIM, H]),
+        (f"blk.{L}.attn_q_norm.weight", 0, [HEAD_DIM]),
+        (f"blk.{L}.attn_k_norm.weight", 0, [HEAD_DIM]),
+        (f"blk.{L}.indexer.q_proj.weight", 2, [H, IDX_HEADS * IDX_DIM]),
+        (f"blk.{L}.indexer.k_proj.weight", 2, [H, IDX_DIM]),
+        (f"blk.{L}.indexer.q_norm.weight", 0, [IDX_DIM]),
+        (f"blk.{L}.indexer.k_norm.weight", 0, [IDX_DIM]),
+        (f"blk.{L}.ffn_gate_inp.weight", 0, [H, N_EXP]),
+        (f"blk.{L}.ffn_gate_exps.weight", 4, [H, MOE_FF, N_EXP]),
+        (f"blk.{L}.ffn_up_exps.weight", 4, [H, MOE_FF, N_EXP]),
+        (f"blk.{L}.ffn_down_exps.weight", 4, [MOE_FF, H, N_EXP]),
+        (f"blk.{L}.ffn_gate_inp_shexp.weight", 0, [H]),
+        (f"blk.{L}.ffn_gate_shexp.weight", 4, [H, SH_FF]),
+        (f"blk.{L}.ffn_up_shexp.weight", 4, [H, SH_FF]),
+        (f"blk.{L}.ffn_down_shexp.weight", 4, [SH_FF, H]),
+    ]
+    mtp_dir_off = Q4BIN_HEADER_SIZE
+    mtp_dir_sz = len(mtp_defs) * 128
+    mtp_data_off = align_up(mtp_dir_off + mtp_dir_sz)
+    m_off = mtp_data_off
+    m_dir = bytearray()
+    m_payloads = []
+    for name, dt, dims in mtp_defs:
+        m_off = align_up(m_off)
+        be, bb = q4_meta[dt]
+        if len(dims) == 3:
+            raw_exp = (dims[0] // be) * bb * dims[1]
+            stride = align_up(raw_exp)
+            data = bytearray()
+            for _ in range(dims[2]):
+                data += make_zeros_dtype(dt, dims[0] * dims[1])
+                data += b"\x00" * (stride - raw_exp)
+            nbytes = len(data)
+        else:
+            stride = 0
+            elems = 1
+            for d in dims:
+                elems *= d
+            data = make_f32(elems, 1.0) if "norm" in name else make_zeros_dtype(dt, elems)
+            nbytes = len(data)
+        m_dir += pack_tensor_entry(name, dt, dims, m_off, nbytes, stride)
+        m_payloads.append((m_off, data))
+        m_off += nbytes
+    mtp_size = align_up(m_off)
+    m_hdr = pack_q4bin_header(len(mtp_defs), 0, 0, mtp_dir_off, mtp_dir_sz, mtp_data_off, mtp_size, hp, magic=Q4MTP_MAGIC, version=Q4MTP_VERSION)
+    with open(mtp_path, "wb") as f:
+        f.write(m_hdr)
+        f.seek(mtp_dir_off); f.write(m_dir)
+        for off, data in m_payloads:
+            f.seek(off); f.write(data)
+        f.seek(mtp_size - 1); f.write(b"\x00")
+
+    print(f"Generated synthetic model: {q4bin_path} ({format_bytes(file_size)}), {engram_path} ({format_bytes(eng_size)}), {mtp_path} ({format_bytes(mtp_size)})")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="HTTP-streaming / local GGUF -> .q4bin + .engram packer")
-    ap.add_argument("--out-dir", default="weights", help="Output directory for model.q4bin & model.engram")
+    ap = argparse.ArgumentParser(description="HTTP-streaming / local GGUF -> .q4bin + .engram + .mtp packer")
+    ap.add_argument("--out-dir", default="weights", help="Output directory for model.q4bin, model.engram & model.mtp")
     ap.add_argument("--repo", default=DEFAULT_REPO, help="Hugging Face repo ID")
     ap.add_argument("--quant", default=DEFAULT_QUANT, help="Quant subdir (default: UD-IQ2_XXS)")
     ap.add_argument("--local-shard1", default=None, help="Optional local path to shard 1 GGUF")
     ap.add_argument("--local-shard2", default=None, help="Optional local path to shard 2 GGUF")
     ap.add_argument("--only-trunk", action="store_true", help="Pack only model.q4bin")
     ap.add_argument("--only-engram", action="store_true", help="Pack only model.engram")
+    ap.add_argument("--only-mtp", action="store_true", help="Pack only model.mtp (blk.40 MTP head, ~464 MiB)")
+    ap.add_argument("--with-mtp", action="store_true", help="Also pack model.mtp alongside trunk & engram")
     ap.add_argument("--dry-run", action="store_true", help="Inspect headers and print sizes without downloading")
     ap.add_argument("--synthetic", action="store_true", help="Generate tiny synthetic model for testing")
     args = ap.parse_args()
@@ -927,12 +1143,20 @@ def main():
     state_path = os.path.join(args.out_dir, ".pack_state.json")
     q4bin_path = os.path.join(args.out_dir, "model.q4bin")
     engram_path = os.path.join(args.out_dir, "model.engram")
+    mtp_path = os.path.join(args.out_dir, "model.mtp")
 
     base_url = f"https://huggingface.co/{args.repo}/resolve/main/{args.quant}/Qwen4-35B-A3B-{args.quant}"
+
+    if args.only_mtp:
+        src1 = LocalByteSource(args.local_shard1) if args.local_shard1 else HTTPByteSource(f"{base_url}-00001-of-00002.gguf")
+        pack_mtp(src1, mtp_path, state_path, dry_run=args.dry_run)
+        return
 
     if not args.only_engram:
         src1 = LocalByteSource(args.local_shard1) if args.local_shard1 else HTTPByteSource(f"{base_url}-00001-of-00002.gguf")
         pack_trunk(src1, q4bin_path, state_path, skip_mtp=True, dry_run=args.dry_run)
+        if args.with_mtp:
+            pack_mtp(src1, mtp_path, state_path, dry_run=args.dry_run)
 
     if not args.only_trunk:
         src2 = LocalByteSource(args.local_shard2) if args.local_shard2 else HTTPByteSource(f"{base_url}-00002-of-00002.gguf")

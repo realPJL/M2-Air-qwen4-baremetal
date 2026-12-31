@@ -134,8 +134,209 @@ static void usage(const char *prog) {
         "  --pin-non-experts       Pin ~1.66 GiB always-active non-expert weights in anonymous RAM\n"
         "  --pin-experts-gb <f>    Pin up to <f> GiB of 3D routed-expert layers (0..K-1) in RAM (default: 0)\n"
         "  --no-expert-prefetch    Disable post-router MADV_WILLNEED expert prefetching\n"
-        "  --no-madv-random        Disable MADV_RANDOM on 3D routed-expert tensors\n",
+        "  --no-madv-random        Disable MADV_RANDOM on 3D routed-expert tensors\n"
+        "  --mtp <model.mtp>       Enable native blk.40 Multi-Token Prediction speculative decoding\n"
+        "  --mtp-drafts <1|2|3>    Speculative draft tokens per verify cycle (default: 1)\n",
         prog);
+}
+
+/* Speculative decode cycle state (shared between CLI run_generation and Dashboard run_serve_loop) */
+typedef struct {
+    float   *sync_h;        /* [Q4_MTP_MAX_BATCH * hc_dim] */
+    float   *chain_h;       /* [hc_dim] */
+    int32_t  sync_tok[Q4_MTP_MAX_BATCH];
+    int      n_sync;
+    int32_t  cur_tok;
+    int      max_drafts;
+} mtp_loop_t;
+
+static int mtp_loop_init(const q4_model_t *m, mtp_loop_t *st, int max_drafts, int32_t first_tok) {
+    const size_t hc_dim = (size_t)m->hp.hc_count * m->hp.hidden_size;
+    memset(st, 0, sizeof(*st));
+    st->sync_h  = (float *)malloc((size_t)Q4_MTP_MAX_BATCH * hc_dim * sizeof(float));
+    st->chain_h = (float *)malloc(hc_dim * sizeof(float));
+    if (!st->sync_h || !st->chain_h) {
+        free(st->sync_h); free(st->chain_h);
+        st->sync_h = st->chain_h = NULL;
+        return -1;
+    }
+    memcpy(st->sync_h, m->mtp->prev_h, hc_dim * sizeof(float));
+    st->sync_tok[0] = first_tok;
+    st->n_sync      = 1;
+    st->cur_tok     = first_tok;
+    st->max_drafts  = max_drafts;
+    return 0;
+}
+
+static void mtp_loop_finish(q4_model_t *m, mtp_loop_t *st) {
+    /* Sync any committed-in-trunk pairs that haven't been flushed to blk.40 KV yet (for multi-turn!) */
+    if (m && m->mtp && st->n_sync > 1 && m->mtp->pos + (st->n_sync - 1) <= m->max_ctx) {
+        q4_mtp_forward_batch(m, st->sync_h, st->sync_tok, st->n_sync - 1, 0);
+        st->n_sync = 0;
+    }
+    free(st->sync_h);
+    free(st->chain_h);
+    st->sync_h = st->chain_h = NULL;
+}
+
+static int mtp_spec_cycle(
+    q4_model_t *m, mtp_loop_t *st, q4_sampler_t *sampler,
+    const int32_t *hist, int hist_len, int rem_tokens,
+    int32_t *out_toks, int *out_n, int *out_hit_eos) {
+    const int V = (int)m->hp.vocab_size;
+    const size_t hc_dim = (size_t)m->hp.hc_count * m->hp.hidden_size;
+    const int32_t eos = (int32_t)m->hp.eos_token_id;
+    const int32_t eot = (int32_t)m->hp.eot_token_id;
+
+    *out_n = 0;
+    *out_hit_eos = 0;
+    if (rem_tokens <= 0 || m->pos >= m->max_ctx) return -1;
+
+    int K_eff = st->max_drafts;
+    if (K_eff > rem_tokens - 1) K_eff = rem_tokens - 1;
+    int max_k_ctx = m->max_ctx - m->pos - 1;
+    if (K_eff > max_k_ctx) K_eff = max_k_ctx;
+    int max_k_mtp = m->max_ctx - m->mtp->pos - st->n_sync;
+    if (K_eff > max_k_mtp) K_eff = max_k_mtp;
+    if (K_eff < 0) K_eff = 0;
+
+    /* Tail single-token step when only 1 token remains */
+    if (K_eff == 0) {
+        if (st->n_sync > 0 && m->mtp->pos + st->n_sync <= m->max_ctx) {
+            q4_mtp_forward_batch(m, st->sync_h, st->sync_tok, st->n_sync, 0);
+        }
+        float *l = q4_forward_token(m, st->cur_tok, 1);
+        if (!l) return -1;
+        int32_t t = q4_sample(l, V, hist, hist_len, sampler);
+        st->n_sync = 0;
+        if (t == eos || t == eot) { *out_hit_eos = 1; return 0; }
+        out_toks[0] = t;
+        *out_n = 1;
+        memcpy(st->sync_h, m->mtp->prev_h, hc_dim * sizeof(float));
+        st->sync_tok[0] = t;
+        st->n_sync = 1;
+        st->cur_tok = t;
+        return 0;
+    }
+
+    /* 1. Sync exact trunk pairs + draft token 1 in ONE batched blk.40 pass */
+    float *d1_logits = q4_mtp_forward_batch(m, st->sync_h, st->sync_tok, st->n_sync, 1);
+    if (!d1_logits) return -1;
+    int mtp_committed_pos = m->mtp->pos;
+
+    /* Copy last 64 history tokens into scratch for exact repeat_penalty across drafts */
+    int32_t tmp_hist[80];
+    int base_len = (hist_len > 64) ? 64 : hist_len;
+    if (base_len > 0) memcpy(tmp_hist, hist + (hist_len - base_len), (size_t)base_len * sizeof(int32_t));
+    int tmp_len = base_len;
+
+    int32_t draft_toks[Q4_MTP_MAX_DRAFTS];
+    int32_t q_ids[Q4_MTP_MAX_DRAFTS][128];
+    float   q_probs[Q4_MTP_MAX_DRAFTS][128];
+    int     q_k[Q4_MTP_MAX_DRAFTS];
+
+    q_k[0] = q4_sample_dist(d1_logits, V, tmp_hist, tmp_len, sampler, q_ids[0], q_probs[0], 128, &draft_toks[0]);
+    tmp_hist[tmp_len++] = draft_toks[0];
+
+    /* 2. Chained drafts 2..K_eff (stop early if previous draft is EOS/EOT) */
+    int actual_K = 1;
+    for (int d = 1; d < K_eff; d++) {
+        if (draft_toks[d - 1] == eos || draft_toks[d - 1] == eot) break;
+        memcpy(st->chain_h, m->mtp->draft_h, hc_dim * sizeof(float));
+        float *dk_logits = q4_mtp_step(m, st->chain_h, draft_toks[d - 1], 1);
+        if (!dk_logits) break;
+        q_k[d] = q4_sample_dist(dk_logits, V, tmp_hist, tmp_len, sampler, q_ids[d], q_probs[d], 128, &draft_toks[d]);
+        tmp_hist[tmp_len++] = draft_toks[d];
+        actual_K++;
+    }
+
+    /* 3. Batched trunk verification of [cur_tok, draft_0, ..., draft_{actual_K-1}] */
+    int     saved_pos = m->pos;
+    int32_t saved_p1  = m->prev_tok1;
+    int32_t v_toks[Q4_MTP_MAX_BATCH];
+    v_toks[0] = st->cur_tok;
+    for (int d = 0; d < actual_K; d++) v_toks[1 + d] = draft_toks[d];
+
+    float *v_logits = q4_verify_batch(m, v_toks, 1 + actual_K);
+    if (!v_logits) return -1;
+    m->mtp->proposed += (uint64_t)actual_K;
+
+    /* 4. Exact lossless acceptance (greedy or Leviathan et al. rejection sampling) */
+    tmp_len = base_len;
+    int n_acc = 0;
+    int32_t bonus_tok = -1;
+    int eos_on_draft = 0;
+    int greedy = (!sampler || sampler->temperature <= 0.0f);
+
+    for (int k = 0; k < actual_K; k++) {
+        const float *Lk = v_logits + (size_t)k * V;
+        if (greedy) {
+            int32_t t_true = q4_sample(Lk, V, tmp_hist, tmp_len, sampler);
+            if (t_true == draft_toks[k]) {
+                if (t_true == eos || t_true == eot) { eos_on_draft = 1; break; }
+                n_acc++;
+                tmp_hist[tmp_len++] = t_true;
+            } else {
+                bonus_tok = t_true;
+                break;
+            }
+        } else {
+            int32_t p_ids[128];
+            float   p_probs[128];
+            int p_k = q4_sample_dist(Lk, V, tmp_hist, tmp_len, sampler, p_ids, p_probs, 128, NULL);
+            float p_val = 0.0f, q_val = 0.0f;
+            for (int i = 0; i < p_k; i++)    if (p_ids[i]    == draft_toks[k]) { p_val = p_probs[i];    break; }
+            for (int i = 0; i < q_k[k]; i++) if (q_ids[k][i] == draft_toks[k]) { q_val = q_probs[k][i]; break; }
+            float u = q4_sampler_rand_u01(sampler);
+            if (q_val > 0.0f && u * q_val <= p_val) {
+                if (draft_toks[k] == eos || draft_toks[k] == eot) { eos_on_draft = 1; break; }
+                n_acc++;
+                tmp_hist[tmp_len++] = draft_toks[k];
+            } else {
+                bonus_tok = q4_sample_residual(p_ids, p_probs, p_k, q_ids[k], q_probs[k], q_k[k], sampler);
+                break;
+            }
+        }
+    }
+    m->mtp->accepted += (uint64_t)(n_acc + (eos_on_draft ? 1 : 0));
+
+    if (!eos_on_draft && bonus_tok < 0 && n_acc == actual_K) {
+        bonus_tok = q4_sample(v_logits + (size_t)actual_K * V, V, tmp_hist, tmp_len, sampler);
+    }
+
+    /* 5. Roll back trunk ONLY on rejection (or accepted EOS so EOS stays out of KV for multi-turn) */
+    if (n_acc < actual_K) {
+        int new_pos = saved_pos + n_acc + 1;
+        int32_t new_p1 = v_toks[n_acc];
+        int32_t new_p2 = (n_acc >= 1) ? v_toks[n_acc - 1] : saved_p1;
+        q4_rollback_state(m, n_acc, new_pos, new_p1, new_p2);
+    }
+
+    /* 6. Rewind MTP KV-cache to exact committed pos and emit accepted + bonus tokens */
+    m->mtp->pos = mtp_committed_pos;
+    for (int j = 0; j < n_acc; j++) {
+        out_toks[(*out_n)++] = draft_toks[j];
+    }
+
+    if (eos_on_draft || bonus_tok == eos || bonus_tok == eot) {
+        *out_hit_eos = 1;
+        if (n_acc > 0 && m->mtp->pos + n_acc <= m->max_ctx) {
+            q4_mtp_forward_batch(m, m->mtp->verify_res_hc, draft_toks, n_acc, 0);
+        }
+        st->n_sync = 0;
+        return 0;
+    }
+
+    out_toks[(*out_n)++] = bonus_tok;
+    for (int j = 0; j < n_acc; j++) {
+        memcpy(st->sync_h + (size_t)j * hc_dim, m->mtp->verify_res_hc + (size_t)j * hc_dim, hc_dim * sizeof(float));
+        st->sync_tok[j] = draft_toks[j];
+    }
+    memcpy(st->sync_h + (size_t)n_acc * hc_dim, m->mtp->verify_res_hc + (size_t)n_acc * hc_dim, hc_dim * sizeof(float));
+    st->sync_tok[n_acc] = bonus_tok;
+    st->n_sync  = n_acc + 1;
+    st->cur_tok = bonus_tok;
+    return 0;
 }
 
 static void run_generation(
@@ -155,6 +356,10 @@ static void run_generation(
 
     double eng_ms0 = q4_engram_wait_ms(m->engram);
     uint64_t eng_rd0 = q4_engram_reads_count(m->engram);
+    uint64_t ec_hits0 = m->exp_cache_hits;
+    uint64_t ec_tot0  = m->exp_cache_total;
+    uint64_t mtp_acc0  = m->mtp ? m->mtp->accepted : 0;
+    uint64_t mtp_prop0 = m->mtp ? m->mtp->proposed : 0;
     proc_rusage_t ru0 = process_rusage();
 
     fprintf(stderr, "Prefilling %d prompt tokens...\n", n_prompt);
@@ -171,33 +376,82 @@ static void run_generation(
     int generated = 0;
     char piece[256];
 
-    for (int step = 0; step < max_gen; step++) {
-        if (!logits) break;
-        int32_t next = q4_sample(logits, (int)m->hp.vocab_size, hist, *hist_len, sampler);
-        if (next == (int32_t)m->hp.eos_token_id || next == (int32_t)m->hp.eot_token_id) {
-            break;
-        }
-        int len = q4_tok_decode_piece(m->tok, next, piece, (int)sizeof(piece));
-        if (len > 0) {
-            fwrite(piece, 1, (size_t)len, stdout);
-            fflush(stdout);
-        }
-        if (*hist_len < hist_cap) hist[(*hist_len)++] = next;
-        generated++;
+    if (m->mtp && logits && max_gen > 0) {
+        int32_t first = q4_sample(logits, (int)m->hp.vocab_size, hist, *hist_len, sampler);
+        if (first != (int32_t)m->hp.eos_token_id && first != (int32_t)m->hp.eot_token_id) {
+            int len = q4_tok_decode_piece(m->tok, first, piece, (int)sizeof(piece));
+            if (len > 0) { fwrite(piece, 1, (size_t)len, stdout); fflush(stdout); }
+            if (*hist_len < hist_cap) hist[(*hist_len)++] = first;
+            generated++;
 
-        if (step + 1 < max_gen) {
-            logits = q4_forward_token(m, next, 1);
+            mtp_loop_t st;
+            if (mtp_loop_init(m, &st, m->mtp->max_drafts, first) == 0) {
+                while (generated < max_gen) {
+                    int32_t out_toks[Q4_MTP_MAX_BATCH];
+                    int n_out = 0, hit_eos = 0;
+                    if (mtp_spec_cycle(m, &st, sampler, hist, *hist_len, max_gen - generated,
+                                       out_toks, &n_out, &hit_eos) != 0) {
+                        break;
+                    }
+                    for (int j = 0; j < n_out; j++) {
+                        int plen = q4_tok_decode_piece(m->tok, out_toks[j], piece, (int)sizeof(piece));
+                        if (plen > 0) { fwrite(piece, 1, (size_t)plen, stdout); fflush(stdout); }
+                        if (*hist_len < hist_cap) hist[(*hist_len)++] = out_toks[j];
+                        generated++;
+                    }
+                    if (hit_eos) break;
+                }
+                mtp_loop_finish(m, &st);
+            }
+        }
+    } else {
+        for (int step = 0; step < max_gen; step++) {
+            if (!logits) break;
+            int32_t next = q4_sample(logits, (int)m->hp.vocab_size, hist, *hist_len, sampler);
+            if (next == (int32_t)m->hp.eos_token_id || next == (int32_t)m->hp.eot_token_id) {
+                break;
+            }
+            int len = q4_tok_decode_piece(m->tok, next, piece, (int)sizeof(piece));
+            if (len > 0) {
+                fwrite(piece, 1, (size_t)len, stdout);
+                fflush(stdout);
+            }
+            if (*hist_len < hist_cap) hist[(*hist_len)++] = next;
+            generated++;
+
+            if (step + 1 < max_gen) {
+                logits = q4_forward_token(m, next, 1);
+            }
         }
     }
     double t_dec = now_sec() - t_dec0;
     proc_rusage_t ru1 = process_rusage();
-    printf("\n\n[stats] prefill: %d tok in %.2fs (%.1f tok/s) | decode: %d tok in %.2fs (%.2f tok/s) | engram wait: %.1f ms (%llu reads) | majflt: %ld | RSS: %.2f GiB\n",
-           n_prompt, t_pf, (t_pf > 0 ? n_prompt / t_pf : 0.0),
-           generated, t_dec, (t_dec > 0 ? generated / t_dec : 0.0),
-           q4_engram_wait_ms(m->engram) - eng_ms0,
-           (unsigned long long)(q4_engram_reads_count(m->engram) - eng_rd0),
-           ru1.majflt - ru0.majflt,
-           current_rss_gib());
+    uint64_t ec_h = m->exp_cache_hits - ec_hits0;
+    uint64_t ec_t = m->exp_cache_total - ec_tot0;
+    double ec_pct = (ec_t > 0) ? (100.0 * (double)ec_h / (double)ec_t) : 0.0;
+    if (m->mtp) {
+        uint64_t ma = m->mtp->accepted - mtp_acc0;
+        uint64_t mp = m->mtp->proposed - mtp_prop0;
+        double mpct = (mp > 0) ? (100.0 * (double)ma / (double)mp) : 0.0;
+        printf("\n\n[stats] prefill: %d tok in %.2fs (%.1f tok/s) | decode: %d tok in %.2fs (%.2f tok/s) | mtp(%dD): %.1f%% (%llu/%llu) | exp_cache: %.1f%% (%llu/%llu) | engram wait: %.1f ms (%llu reads) | majflt: %ld | RSS: %.2f GiB\n",
+               n_prompt, t_pf, (t_pf > 0 ? n_prompt / t_pf : 0.0),
+               generated, t_dec, (t_dec > 0 ? generated / t_dec : 0.0),
+               m->mtp->max_drafts, mpct, (unsigned long long)ma, (unsigned long long)mp,
+               ec_pct, (unsigned long long)ec_h, (unsigned long long)ec_t,
+               q4_engram_wait_ms(m->engram) - eng_ms0,
+               (unsigned long long)(q4_engram_reads_count(m->engram) - eng_rd0),
+               ru1.majflt - ru0.majflt,
+               current_rss_gib());
+    } else {
+        printf("\n\n[stats] prefill: %d tok in %.2fs (%.1f tok/s) | decode: %d tok in %.2fs (%.2f tok/s) | exp_cache: %.1f%% (%llu/%llu) | engram wait: %.1f ms (%llu reads) | majflt: %ld | RSS: %.2f GiB\n",
+               n_prompt, t_pf, (t_pf > 0 ? n_prompt / t_pf : 0.0),
+               generated, t_dec, (t_dec > 0 ? generated / t_dec : 0.0),
+               ec_pct, (unsigned long long)ec_h, (unsigned long long)ec_t,
+               q4_engram_wait_ms(m->engram) - eng_ms0,
+               (unsigned long long)(q4_engram_reads_count(m->engram) - eng_rd0),
+               ru1.majflt - ru0.majflt,
+               current_rss_gib());
+    }
 }
 
 /* Persistent JSON-lines stdio server for live Dashboard & Chat UI */
@@ -207,14 +461,15 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
     printf("{\"type\":\"ready\",\"layers\":%u,\"dim\":%u,\"hc\":%u,\"experts\":%u,"
            "\"experts_used\":%u,\"vocab\":%u,\"threads\":%d,\"prefill_threads\":%d,\"ctx\":%d,"
            "\"load_ms\":%.2f,\"rss_gib\":%.3f,\"pin_non_experts\":%d,"
-           "\"pinned_gib\":%.3f,\"pinned_exp_gib\":%.3f,\"pinned_exp_layers\":%d,"
-           "\"expert_prefetch\":%d,\"expert_madv_random\":%d}\n",
+           "\"pinned_gib\":%.3f,\"pinned_exp_gib\":%.3f,\"pinned_exp_layers\":%d,\"exp_cache_slots\":%d,"
+           "\"expert_prefetch\":%d,\"expert_madv_random\":%d,\"mtp_enabled\":%d,\"mtp_drafts\":%d}\n",
            m->hp.n_layers, m->hp.hidden_size, m->hp.hc_count,
            m->hp.n_experts, m->hp.n_experts_used, m->hp.vocab_size,
            n_threads, m->prefill_threads, max_ctx, load_ms, current_rss_gib(),
            m->pin_non_experts, (double)m->pinned_bytes / (1024.0 * 1024.0 * 1024.0),
-           (double)m->pinned_exp_bytes / (1024.0 * 1024.0 * 1024.0), m->pinned_exp_layers,
-           m->expert_prefetch, m->expert_madv_random);
+           (double)m->pinned_exp_bytes / (1024.0 * 1024.0 * 1024.0), m->pinned_exp_layers, m->exp_cache_slots,
+           m->expert_prefetch, m->expert_madv_random,
+           m->mtp ? 1 : 0, m->mtp ? m->mtp->max_drafts : 0);
     fflush(stdout);
 
     int32_t *hist = (int32_t *)malloc((size_t)max_ctx * sizeof(int32_t));
@@ -283,6 +538,10 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
             g_stop_gen = 0;
             double eng_ms_start = q4_engram_wait_ms(m->engram);
             uint64_t eng_rd_start = q4_engram_reads_count(m->engram);
+            uint64_t ec_hits_start = m->exp_cache_hits;
+            uint64_t ec_tot_start  = m->exp_cache_total;
+            uint64_t mtp_acc_start  = m->mtp ? m->mtp->accepted : 0;
+            uint64_t mtp_prop_start = m->mtp ? m->mtp->proposed : 0;
             proc_rusage_t ru_start = process_rusage();
             double t_req0 = now_sec();
 
@@ -332,59 +591,149 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
             int pending_len = 0;
             char piece[256];
 
-            for (int step = 0; step < max_gen; step++) {
-                if (g_stop_gen) { stop_reason = "stopped"; break; }
-                if (!logits || m->pos >= max_ctx) { stop_reason = "ctx_limit"; break; }
-
-                int32_t next = q4_sample(logits, (int)m->hp.vocab_size, hist, hist_len, &sampler);
-                if (next == (int32_t)m->hp.eos_token_id || next == (int32_t)m->hp.eot_token_id) {
+            if (m->mtp && logits && max_gen > 0) {
+                /* Speculative MTP decode loop: emits 1..(K+1) verified tokens per cycle! */
+                int32_t first = q4_sample(logits, (int)m->hp.vocab_size, hist, hist_len, &sampler);
+                if (first == (int32_t)m->hp.eos_token_id || first == (int32_t)m->hp.eot_token_id) {
                     stop_reason = "eos";
-                    break;
+                } else {
+                    double t_now = now_sec();
+                    t_first_tok = (t_now - t_req0) * 1e3;
+                    int plen = q4_tok_decode_piece(m->tok, first, piece, (int)sizeof(piece));
+                    if (plen > 0 && pending_len + plen < (int)sizeof(utf8_pending)) {
+                        memcpy(utf8_pending + pending_len, piece, (size_t)plen);
+                        pending_len += plen;
+                    }
+                    int emit_len = utf8_complete_prefix(utf8_pending, pending_len);
+                    if (hist_len < max_ctx) hist[hist_len++] = first;
+                    generated++;
+                    t_prev = t_now;
+
+                    fputs("{\"type\":\"token\",\"text\":", stdout);
+                    print_json_str(utf8_pending, emit_len);
+                    printf(",\"token_id\":%d,\"step\":%d,\"elapsed_ms\":%.2f,\"inst_tps\":0.00,"
+                           "\"avg_tps\":0.00,\"engram_delta_ms\":0.000,\"rss_gib\":%.3f,\"cpu_pct\":0.0}\n",
+                           first, generated, (t_now - t_dec0) * 1e3, current_rss_gib());
+                    fflush(stdout);
+                    if (emit_len > 0) {
+                        memmove(utf8_pending, utf8_pending + emit_len, (size_t)(pending_len - emit_len));
+                        pending_len -= emit_len;
+                    }
+
+                    mtp_loop_t st;
+                    if (mtp_loop_init(m, &st, m->mtp->max_drafts, first) == 0) {
+                        while (generated < max_gen) {
+                            if (g_stop_gen) { stop_reason = "stopped"; break; }
+                            if (m->pos >= max_ctx) { stop_reason = "ctx_limit"; break; }
+
+                            int32_t out_toks[Q4_MTP_MAX_BATCH];
+                            int n_out = 0, hit_eos = 0;
+                            if (mtp_spec_cycle(m, &st, &sampler, hist, hist_len, max_gen - generated,
+                                               out_toks, &n_out, &hit_eos) != 0) {
+                                stop_reason = "ctx_limit";
+                                break;
+                            }
+
+                            double t_cyc = now_sec();
+                            double cyc_dt = t_cyc - t_prev;
+                            double dec_elapsed = t_cyc - t_dec0;
+                            double inst_tps = (cyc_dt > 1e-6 && n_out > 0) ? ((double)n_out / cyc_dt) : 0.0;
+                            double cur_eng_ms = q4_engram_wait_ms(m->engram);
+                            double eng_delta = (n_out > 0) ? ((cur_eng_ms - prev_eng_ms) / (double)n_out) : 0.0;
+                            prev_eng_ms = cur_eng_ms;
+                            t_prev = t_cyc;
+
+                            double cur_cpu = process_cpu_sec();
+                            double wall_dt = t_cyc - prev_wall;
+                            double cpu_pct = (wall_dt > 1e-4) ? (((cur_cpu - prev_cpu) / wall_dt) * 100.0 / 8.0) : 0.0;
+                            if (cpu_pct > 100.0) cpu_pct = 100.0;
+                            if (wall_dt > 0.25) { prev_cpu = cur_cpu; prev_wall = t_cyc; }
+                            double rss_now = current_rss_gib();
+
+                            for (int j = 0; j < n_out; j++) {
+                                int32_t tok = out_toks[j];
+                                int p_l = q4_tok_decode_piece(m->tok, tok, piece, (int)sizeof(piece));
+                                if (p_l > 0 && pending_len + p_l < (int)sizeof(utf8_pending)) {
+                                    memcpy(utf8_pending + pending_len, piece, (size_t)p_l);
+                                    pending_len += p_l;
+                                }
+                                int e_l = utf8_complete_prefix(utf8_pending, pending_len);
+                                if (hist_len < max_ctx) hist[hist_len++] = tok;
+                                generated++;
+                                double avg_tps = (dec_elapsed > 1e-6 && generated > 1) ? ((generated - 1) / dec_elapsed) : inst_tps;
+
+                                fputs("{\"type\":\"token\",\"text\":", stdout);
+                                print_json_str(utf8_pending, e_l);
+                                printf(",\"token_id\":%d,\"step\":%d,\"elapsed_ms\":%.2f,\"inst_tps\":%.2f,"
+                                       "\"avg_tps\":%.2f,\"engram_delta_ms\":%.3f,\"rss_gib\":%.3f,\"cpu_pct\":%.1f}\n",
+                                       tok, generated, dec_elapsed * 1e3, inst_tps, avg_tps,
+                                       eng_delta, rss_now, cpu_pct);
+                                fflush(stdout);
+                                if (e_l > 0) {
+                                    memmove(utf8_pending, utf8_pending + e_l, (size_t)(pending_len - e_l));
+                                    pending_len -= e_l;
+                                }
+                            }
+                            if (hit_eos) { stop_reason = "eos"; break; }
+                        }
+                        mtp_loop_finish(m, &st);
+                    }
                 }
+            } else {
+                for (int step = 0; step < max_gen; step++) {
+                    if (g_stop_gen) { stop_reason = "stopped"; break; }
+                    if (!logits || m->pos >= max_ctx) { stop_reason = "ctx_limit"; break; }
 
-                double t_now = now_sec();
-                if (t_first_tok < 0.0) t_first_tok = (t_now - t_req0) * 1e3;
+                    int32_t next = q4_sample(logits, (int)m->hp.vocab_size, hist, hist_len, &sampler);
+                    if (next == (int32_t)m->hp.eos_token_id || next == (int32_t)m->hp.eot_token_id) {
+                        stop_reason = "eos";
+                        break;
+                    }
 
-                int plen = q4_tok_decode_piece(m->tok, next, piece, (int)sizeof(piece));
-                if (plen > 0 && pending_len + plen < (int)sizeof(utf8_pending)) {
-                    memcpy(utf8_pending + pending_len, piece, (size_t)plen);
-                    pending_len += plen;
-                }
-                int emit_len = utf8_complete_prefix(utf8_pending, pending_len);
+                    double t_now = now_sec();
+                    if (t_first_tok < 0.0) t_first_tok = (t_now - t_req0) * 1e3;
 
-                if (hist_len < max_ctx) hist[hist_len++] = next;
-                generated++;
+                    int plen = q4_tok_decode_piece(m->tok, next, piece, (int)sizeof(piece));
+                    if (plen > 0 && pending_len + plen < (int)sizeof(utf8_pending)) {
+                        memcpy(utf8_pending + pending_len, piece, (size_t)plen);
+                        pending_len += plen;
+                    }
+                    int emit_len = utf8_complete_prefix(utf8_pending, pending_len);
 
-                double tok_dt = t_now - t_prev;
-                double dec_elapsed = t_now - t_dec0;
-                double inst_tps = (tok_dt > 1e-6) ? (1.0 / tok_dt) : 0.0;
-                double avg_tps  = (dec_elapsed > 1e-6 && generated > 1) ? ((generated - 1) / dec_elapsed) : inst_tps;
-                double cur_eng_ms = q4_engram_wait_ms(m->engram);
-                double eng_delta = cur_eng_ms - prev_eng_ms;
-                prev_eng_ms = cur_eng_ms;
-                t_prev = t_now;
+                    if (hist_len < max_ctx) hist[hist_len++] = next;
+                    generated++;
 
-                double cur_cpu = process_cpu_sec();
-                double wall_dt = t_now - prev_wall;
-                double cpu_pct = (wall_dt > 1e-4) ? (((cur_cpu - prev_cpu) / wall_dt) * 100.0 / 8.0) : 0.0;
-                if (cpu_pct > 100.0) cpu_pct = 100.0;
-                if (wall_dt > 0.25) { prev_cpu = cur_cpu; prev_wall = t_now; }
+                    double tok_dt = t_now - t_prev;
+                    double dec_elapsed = t_now - t_dec0;
+                    double inst_tps = (tok_dt > 1e-6) ? (1.0 / tok_dt) : 0.0;
+                    double avg_tps  = (dec_elapsed > 1e-6 && generated > 1) ? ((generated - 1) / dec_elapsed) : inst_tps;
+                    double cur_eng_ms = q4_engram_wait_ms(m->engram);
+                    double eng_delta = cur_eng_ms - prev_eng_ms;
+                    prev_eng_ms = cur_eng_ms;
+                    t_prev = t_now;
 
-                fputs("{\"type\":\"token\",\"text\":", stdout);
-                print_json_str(utf8_pending, emit_len);
-                printf(",\"token_id\":%d,\"step\":%d,\"elapsed_ms\":%.2f,\"inst_tps\":%.2f,"
-                       "\"avg_tps\":%.2f,\"engram_delta_ms\":%.3f,\"rss_gib\":%.3f,\"cpu_pct\":%.1f}\n",
-                       next, generated, dec_elapsed * 1e3, inst_tps, avg_tps,
-                       eng_delta, current_rss_gib(), cpu_pct);
-                fflush(stdout);
+                    double cur_cpu = process_cpu_sec();
+                    double wall_dt = t_now - prev_wall;
+                    double cpu_pct = (wall_dt > 1e-4) ? (((cur_cpu - prev_cpu) / wall_dt) * 100.0 / 8.0) : 0.0;
+                    if (cpu_pct > 100.0) cpu_pct = 100.0;
+                    if (wall_dt > 0.25) { prev_cpu = cur_cpu; prev_wall = t_now; }
 
-                if (emit_len > 0) {
-                    memmove(utf8_pending, utf8_pending + emit_len, (size_t)(pending_len - emit_len));
-                    pending_len -= emit_len;
-                }
+                    fputs("{\"type\":\"token\",\"text\":", stdout);
+                    print_json_str(utf8_pending, emit_len);
+                    printf(",\"token_id\":%d,\"step\":%d,\"elapsed_ms\":%.2f,\"inst_tps\":%.2f,"
+                           "\"avg_tps\":%.2f,\"engram_delta_ms\":%.3f,\"rss_gib\":%.3f,\"cpu_pct\":%.1f}\n",
+                           next, generated, dec_elapsed * 1e3, inst_tps, avg_tps,
+                           eng_delta, current_rss_gib(), cpu_pct);
+                    fflush(stdout);
 
-                if (step + 1 < max_gen && !g_stop_gen) {
-                    logits = q4_forward_token(m, next, 1);
+                    if (emit_len > 0) {
+                        memmove(utf8_pending, utf8_pending + emit_len, (size_t)(pending_len - emit_len));
+                        pending_len -= emit_len;
+                    }
+
+                    if (step + 1 < max_gen && !g_stop_gen) {
+                        logits = q4_forward_token(m, next, 1);
+                    }
                 }
             }
 
@@ -408,18 +757,28 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
             if (avg_cpu_pct > 100.0) avg_cpu_pct = 100.0;
             double total_eng_ms = q4_engram_wait_ms(m->engram) - eng_ms_start;
             uint64_t total_eng_rd = q4_engram_reads_count(m->engram) - eng_rd_start;
+            uint64_t ec_hits_run = m->exp_cache_hits - ec_hits_start;
+            uint64_t ec_tot_run  = m->exp_cache_total - ec_tot_start;
+            double ec_hit_pct = (ec_tot_run > 0) ? (100.0 * (double)ec_hits_run / (double)ec_tot_run) : -1.0;
+            uint64_t mtp_acc_run  = m->mtp ? (m->mtp->accepted - mtp_acc_start) : 0;
+            uint64_t mtp_prop_run = m->mtp ? (m->mtp->proposed - mtp_prop_start) : 0;
+            double mtp_accept_pct = (mtp_prop_run > 0) ? (100.0 * (double)mtp_acc_run / (double)mtp_prop_run) : -1.0;
             if (t_first_tok < 0.0) t_first_tok = t_pf * 1e3;
 
             printf("{\"type\":\"done\",\"stop_reason\":\"%s\",\"prompt_tokens\":%d,\"gen_tokens\":%d,"
                    "\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,\"decode_ms\":%.2f,\"decode_tps\":%.2f,"
                    "\"ttft_ms\":%.2f,\"total_ms\":%.2f,\"engram_wait_ms\":%.2f,\"engram_reads\":%llu,"
-                   "\"majflt\":%ld,\"minflt\":%ld,\"rss_gib\":%.3f,\"cpu_pct\":%.1f,\"ctx_used\":%d}\n",
+                   "\"majflt\":%ld,\"minflt\":%ld,\"exp_cache_hit_pct\":%.1f,"
+                   "\"mtp_enabled\":%d,\"mtp_drafts\":%d,\"mtp_accepted\":%llu,\"mtp_proposed\":%llu,\"mtp_accept_pct\":%.1f,"
+                   "\"rss_gib\":%.3f,\"cpu_pct\":%.1f,\"ctx_used\":%d}\n",
                    stop_reason, n_prompt, generated,
                    t_pf * 1e3, (t_pf > 0 ? n_prompt / t_pf : 0.0),
                    t_dec * 1e3, (t_dec > 0 ? generated / t_dec : 0.0),
                    t_first_tok, total_wall * 1e3,
                    total_eng_ms, (unsigned long long)total_eng_rd,
-                   total_majflt, total_minflt,
+                   total_majflt, total_minflt, ec_hit_pct,
+                   m->mtp ? 1 : 0, m->mtp ? m->mtp->max_drafts : 0,
+                   (unsigned long long)mtp_acc_run, (unsigned long long)mtp_prop_run, mtp_accept_pct,
                    current_rss_gib(), avg_cpu_pct, m->pos);
             fflush(stdout);
             turn++;
@@ -432,6 +791,7 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
 int main(int argc, char **argv) {
     const char *model_path  = NULL;
     const char *engram_path = NULL;
+    const char *mtp_path    = NULL;
     const char *prompt      = NULL;
     int raw_mode   = 0;
     int chat_mode  = 0;
@@ -440,6 +800,7 @@ int main(int argc, char **argv) {
     int max_gen    = 512;
     int max_ctx    = 4096;
     int n_threads  = 4;
+    int mtp_drafts = 1;
     q4_load_opts_t load_opts = q4_load_opts_default();
 
     q4_sampler_t sampler = {
@@ -470,6 +831,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--pin-experts-gb") && i + 1 < argc) load_opts.pin_experts_gb = atof(argv[++i]);
         else if (!strcmp(argv[i], "--no-expert-prefetch"))      load_opts.expert_prefetch = 0;
         else if (!strcmp(argv[i], "--no-madv-random"))          load_opts.expert_madv_random = 0;
+        else if (!strcmp(argv[i], "--mtp") && i + 1 < argc)     mtp_path = argv[++i];
+        else if (!strcmp(argv[i], "--mtp-drafts") && i + 1 < argc) mtp_drafts = atoi(argv[++i]);
         else { usage(argv[0]); return 1; }
     }
 
@@ -489,13 +852,21 @@ int main(int argc, char **argv) {
             load_opts.expert_prefetch, load_opts.expert_madv_random);
     q4_model_t *m = q4_model_load_ex(model_path, engram_path, max_ctx, n_threads, &load_opts);
     if (!m) return 1;
+    if (mtp_path && mtp_path[0] != '\0') {
+        if (q4_mtp_load(m, mtp_path, mtp_drafts) != 0) {
+            fprintf(stderr, "Failed to load MTP drafter '%s'\n", mtp_path);
+            q4_model_free(m);
+            return 1;
+        }
+    }
     double load_ms = (now_sec() - t0) * 1e3;
-    fprintf(stderr, "Loaded in %.2f ms | layers=%u dim=%u hc=%u experts=%ux%u vocab=%u | pinned=%.2f+%.2f GiB (%d exp layers) | RSS=%.2f GiB\n",
+    fprintf(stderr, "Loaded in %.2f ms | layers=%u dim=%u hc=%u experts=%ux%u vocab=%u | pinned=%.2f+%.2f GiB (%d exp slots/L across %dL) | mtp=%s(%dD) | RSS=%.2f GiB\n",
             load_ms, m->hp.n_layers, m->hp.hidden_size, m->hp.hc_count,
             m->hp.n_experts, m->hp.moe_ff_size, m->hp.vocab_size,
             (double)m->pinned_bytes / (1024.0 * 1024.0 * 1024.0),
             (double)m->pinned_exp_bytes / (1024.0 * 1024.0 * 1024.0),
-            m->pinned_exp_layers, current_rss_gib());
+            m->exp_cache_slots > 0 ? m->exp_cache_slots : (m->pinned_exp_layers > 0 ? (int)m->hp.n_experts : 0),
+            m->pinned_exp_layers, m->mtp ? "ON" : "OFF", m->mtp ? m->mtp->max_drafts : 0, current_rss_gib());
 
     if (serve_mode) {
         run_serve_loop(m, load_ms, max_ctx, n_threads);

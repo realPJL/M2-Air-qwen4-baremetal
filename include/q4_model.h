@@ -19,12 +19,32 @@ typedef struct {
     q4_dtype_t  dtype;
     uint64_t    dims[4];
     uint64_t    expert_stride;
+    uint64_t    file_offset;
 } q4_tensor_t;
+
+/* Per-layer dynamic hot-expert RAM cache (CLOCK-LFU across all 40 layers, 128B aligned) */
+typedef struct {
+    int       capacity;           /* slots allocated in anonymous RAM (0 = disabled) */
+    int       used;               /* populated slots [0..capacity] */
+    int       clock_hand;         /* CLOCK-LFU replacement hand */
+    uint32_t  access_tick;        /* periodic hit-counter aging counter */
+    size_t    slot_bytes;         /* total 128B-aligned bytes per expert (gate + up + down) */
+    size_t    off_up;             /* byte offset of up_exps within a slot */
+    size_t    off_down;           /* byte offset of down_exps within a slot */
+    uint8_t  *pool;               /* slice of pinned_exp_buf (capacity * slot_bytes) */
+    const uint8_t *mmap_base;     /* backing mmap base (trunk or mtp) for MADV_DONTNEED */
+    int16_t   exp_to_slot[256];   /* expert id -> slot [0..capacity-1], or -1 */
+    int16_t   slot_to_exp[256];   /* slot -> expert id [0..255], or -1 */
+    uint16_t  hits[256];          /* routing frequency counter per expert (aged periodically) */
+    uint8_t   slot_ref[256];      /* CLOCK-LFU reference count [0..3] */
+    uint8_t   slot_pinned[256];   /* 1 while actively read by current token/batch (never evict) */
+} q4_exp_cache_t;
 
 typedef struct {
     int is_recurrent;
     int is_ple;
-    int exps_pinned;
+    int exps_pinned;              /* 1 = all experts statically pinned in RAM (full budget) */
+    q4_exp_cache_t exp_cache;     /* dynamic per-layer hot-expert cache when partially budgeted */
 
     /* Hyper-connections (4 streams) */
     q4_tensor_t hc_attn_norm;
@@ -74,9 +94,80 @@ typedef struct {
     q4_tensor_t ffn_down_shexp;
 } q4_layer_t;
 
+#define Q4_MTP_MAX_DRAFTS 3
+#define Q4_MTP_MAX_BATCH  (Q4_MTP_MAX_DRAFTS + 1)
+
+/* Forward-declared batch workspace for persistent speculative verification */
+typedef struct q4_batch_ws q4_batch_ws_t;
+
+/* Per-step DeltaNet + PLE rollback checkpoint (saved in parallel during verify batch) */
+typedef struct {
+    float *ssm_state[Q4_MAX_LAYERS];     /* [n_v_heads * d * d] for recurrent layers */
+    float *ssm_conv_hist[Q4_MAX_LAYERS]; /* [(kernel-1) * conv_dim] for recurrent layers */
+    int    ssm_conv_head[Q4_MAX_LAYERS];
+    float *ple_conv_hist;                /* [ple_conv_hist_len * hc_dim] */
+    int    ple_conv_head;
+} q4_state_ckpt_t;
+
+/* Native blk.40 Multi-Token Prediction (MTP) drafter & speculative verifier state */
+typedef struct {
+    int       fd;
+    void     *mmap_base;
+    size_t    mmap_size;
+    uint8_t  *pinned_buf;        /* ~32.2 MiB always-active blk.40 non-experts */
+    size_t    pinned_bytes;
+    uint8_t  *pinned_exp_buf;    /* optional hot-expert cache for blk.40 */
+    size_t    pinned_exp_bytes;
+    int       exp_cache_slots;
+
+    /* blk.40 QSA + HC + MoE layer + 6 MTP-specific nextn.* tensors */
+    q4_layer_t  layer;
+    q4_tensor_t nextn_enorm;        /* [H] F32 */
+    q4_tensor_t nextn_hnorm;        /* [hc * H] F32 */
+    q4_tensor_t nextn_eh_proj;      /* [2*H, H] Q4_K */
+    q4_tensor_t nextn_hc_head_norm; /* [hc * H] F32 */
+    q4_tensor_t nextn_hc_head_down; /* [hc * H, lr] Q4_K */
+    q4_tensor_t nextn_hc_head_up;   /* [lr, hc * H] Q4_K */
+
+    /* blk.40 own FP16 KV cache + Indexer cache */
+    uint16_t *k_cache;
+    uint16_t *v_cache;
+    float    *idx_raw_k;
+    float    *idx_pooled_k;
+    int       pos;               /* committed/current MTP KV position */
+
+    /* Last committed trunk Layer-39 res_hc (for multi-chunk prefill & multi-turn sync) */
+    float    *prev_h;            /* [hc * H] */
+    int       has_prev_h;
+
+    /* Reusable scratch for MTP draft & speculative verify (B <= Q4_MTP_MAX_BATCH) */
+    float    *eh_in;             /* [hc * 2 * H] */
+    float    *draft_h;           /* [hc * H] output res_hc of latest blk.40 step */
+    float    *draft_logits;      /* [vocab_size] */
+    float    *verify_logits;     /* [Q4_MTP_MAX_BATCH * vocab_size] */
+    float    *verify_res_hc;     /* [Q4_MTP_MAX_BATCH * hc * H] */
+    float    *verify_ple_emb;    /* [Q4_MTP_MAX_BATCH * H] */
+    q4_batch_ws_t *verify_ws;    /* persistent tiny B=4 workspace (~4 MiB) */
+
+    /* Rollback checkpoints after verify token b = 0 .. max_drafts-1 */
+    int             max_drafts;
+    q4_state_ckpt_t ckpt[Q4_MTP_MAX_DRAFTS];
+
+    /* Wiring config (empirically verified against weights/model.mtp):
+     *   eh_order:    0 = [enorm(e); hnorm(h)[c]], 1 = [hnorm(h)[c]; enorm(e)]
+     *   rope_offset: RoPE position offset relative to mtp_pos (0 or 1) */
+    int       eh_order;
+    int       rope_offset;
+
+    /* Telemetry */
+    uint64_t  proposed;
+    uint64_t  accepted;
+} q4_mtp_t;
+
 typedef struct {
     /* mmap backing for model.q4bin + optional pinned anonymous RAM for hot non-experts */
     int          fd;
+    int          nocache_fd;      /* persistent F_NOCACHE fd for thread-safe parallel pread() into exp_cache */
     void        *mmap_base;
     size_t       mmap_size;
     size_t       page_size;
@@ -84,7 +175,10 @@ typedef struct {
     size_t       pinned_bytes;
     uint8_t     *pinned_exp_buf;
     size_t       pinned_exp_bytes;
-    int          pinned_exp_layers;
+    int          pinned_exp_layers; /* full static layers (if all 256 fit) or dynamic slots/layer */
+    int          exp_cache_slots;   /* dynamic slots per layer across all layers (0 = static/off) */
+    uint64_t     exp_cache_hits;    /* telemetry: total routed expert lookups served from RAM cache */
+    uint64_t     exp_cache_total;   /* telemetry: total routed expert lookups */
     int          pin_non_experts;
     int          expert_prefetch;
     int          expert_madv_random;
@@ -170,6 +264,9 @@ typedef struct {
     float           *moe_thr_up[16];   /* [max(moe_ff, shared_ff)] */
     q4_block_q8_k_t *moe_thr_q8k[16];  /* [max_ff / 256] */
     q4_block_q8_0_t *moe_thr_q80[16];  /* [max_ff / 32] */
+
+    /* Optional native blk.40 Multi-Token Prediction (MTP) speculative decoder */
+    q4_mtp_t        *mtp;
 } q4_model_t;
 
 typedef struct {
@@ -215,8 +312,43 @@ float      *q4_forward_token(q4_model_t *m, int32_t token_id, int compute_logits
 /* Prefill a sequence of n_tokens (uses batch-parallel Engram SSD fetch, only computes logits for last token) */
 float      *q4_prefill(q4_model_t *m, const int32_t *tokens, int n_tokens);
 
+/* Load optional native blk.40 MTP drafter (model.mtp) onto an already-loaded model.
+ * max_drafts: 1..Q4_MTP_MAX_DRAFTS (allocates max_drafts rollback checkpoints).
+ * Returns 0 on success, -1 on error. */
+int         q4_mtp_load(q4_model_t *m, const char *mtp_path, int max_drafts);
+void        q4_mtp_free(q4_model_t *m);
+
+/* Run blk.40 MTP over B consecutive (h_in[b], tok_in[b]) pairs starting at m->mtp->pos.
+ * Advances m->mtp->pos by B, stores last blk.40 res_hc into m->mtp->draft_h, and if
+ * compute_last_logits != 0 computes m->mtp->draft_logits via nextn.hc_head + output.weight. */
+float      *q4_mtp_forward_batch(q4_model_t *m, const float *h_in_batch, const int32_t *tok_in_batch, int B, int compute_last_logits);
+
+/* Single-step convenience wrapper for MTP drafting */
+float      *q4_mtp_step(q4_model_t *m, const float *h_in, int32_t tok_in, int compute_logits);
+
+/* Speculative trunk verification of B tokens (1 <= B <= Q4_MTP_MAX_BATCH):
+ * Runs trunk batched over tokens[0..B-1], saves DeltaNet+PLE rollback checkpoints after
+ * b = 0..B-2, copies Layer-39 res_hc[0..B-1] into m->mtp->verify_res_hc, and computes
+ * ALL B output logit vectors in m->mtp->verify_logits (reading output.weight ONCE!).
+ * Returns pointer to m->mtp->verify_logits (row stride = vocab_size). */
+float      *q4_verify_batch(q4_model_t *m, const int32_t *tokens, int B);
+
+/* Roll back trunk state to checkpoint ckpt_idx (0..B-2) saved during the most recent
+ * q4_verify_batch() call, restoring m->pos, m->prev_tok1, m->prev_tok2, DeltaNet & PLE state. */
+void        q4_rollback_state(q4_model_t *m, int ckpt_idx, int new_pos, int32_t prev1, int32_t prev2);
+
 /* Sample next token ID from logits[vocab_size] */
 int32_t     q4_sample(const float *logits, int vocab_size, const int32_t *history, int hist_len, q4_sampler_t *s);
+
+/* Speculative sampling helpers (exact Leviathan et al. lossless rejection sampling):
+ * - q4_sample_dist: computes filtered top-K probability distribution into out_ids/out_probs
+ *   (length <= max_k), returns actual k_eff, and optionally samples a token into *out_tok.
+ * - q4_sample_residual: samples from normalized max(0, p(x) - q(x)) on draft rejection. */
+int         q4_sample_dist(const float *logits, int vocab_size, const int32_t *history, int hist_len,
+                           q4_sampler_t *s, int32_t *out_ids, float *out_probs, int max_k, int32_t *out_tok);
+int32_t     q4_sample_residual(const int32_t *p_ids, const float *p_probs, int p_k,
+                               const int32_t *q_ids, const float *q_probs, int q_k, q4_sampler_t *s);
+float       q4_sampler_rand_u01(q4_sampler_t *s);
 
 #ifdef __cplusplus
 }

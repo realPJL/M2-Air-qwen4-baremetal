@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
 echo "============================================================"
-echo "  qwen4-baremetal v1.2.0 — Bare-Metal C11 / ARM64 NEON"
+echo "  qwen4-baremetal v1.3.0 — Bare-Metal C11 / ARM64 NEON"
 echo "============================================================"
 
 # 1. Verify platform & compiler
@@ -37,18 +37,25 @@ if [[ ! -f "weights/model.q4bin" || ! -f "weights/model.engram" ]]; then
     echo "      This will stream Qwen4-35B-A3B (UD-IQ2_XXS) directly from Hugging Face into:"
     echo "        - weights/model.q4bin   (10.60 GiB, 128-byte aligned trunk)"
     echo "        - weights/model.engram  (10.73 GiB, SSD-streamed 20.5B Engram table)"
-    echo "      Total disk space required: ~21.4 GiB (resumable if interrupted)."
+    echo "        - weights/model.mtp     (0.46 GiB, native blk.40 MTP speculative head)"
+    echo "      Total disk space required: ~21.8 GiB (resumable if interrupted)."
     echo ""
     read -r -p "Download & pack weights now? [Y/n] " reply
     reply="${reply:-Y}"
     if [[ ! "$reply" =~ ^[Yy]$ ]]; then
         echo "Skipped weight download. Run later with:"
-        echo "  python3 tools/pack_q4bin.py --out-dir weights"
+        echo "  python3 tools/pack_q4bin.py --with-mtp --out-dir weights"
         exit 0
     fi
-    python3 tools/pack_q4bin.py --out-dir weights
+    python3 tools/pack_q4bin.py --with-mtp --out-dir weights
 else
-    echo "[2/3] Found weights/model.q4bin and weights/model.engram."
+    if [[ -f "weights/model.mtp" ]]; then
+        echo "[2/3] Found weights/model.q4bin, weights/model.engram, and weights/model.mtp (MTP enabled)."
+    else
+        echo "[2/3] Found weights/model.q4bin and weights/model.engram."
+        echo "      Tip: enable native MTP speculative decoding (464 MiB) with:"
+        echo "        python3 tools/pack_q4bin.py --only-mtp --out-dir weights"
+    fi
 fi
 
 # 4. Auto-detect Apple Silicon P+E cores & unified RAM, then launch Dashboard UI
@@ -90,4 +97,4 @@ fi
 
 echo "[3/3] Starting Live Dashboard on http://127.0.0.1:8420 (decode=${P_CORES}P, prefill=${PF_THREADS}T P+E, RAM=${MEM_GB}GB, pin=${PIN_MODE})..."
 echo "      Press Ctrl+C to stop."
-exec python3 dashboard/server.py --tag v1.2.0 --threads "$P_CORES" "${EXTRA_ARGS[@]}"
+exec python3 dashboard/server.py --tag v1.3.0 --threads "$P_CORES" "${EXTRA_ARGS[@]}"

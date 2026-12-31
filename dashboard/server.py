@@ -42,10 +42,13 @@ def detect_hardware():
 
 
 class Qwen4Engine:
-    def __init__(self, binary, model_path, engram_path, ctx=4096, threads=4, prefill_threads=0, engine_tag="v1.2.0", pin_non_experts=False, pin_experts_gb=0.0, expert_prefetch=True):
+    def __init__(self, binary, model_path, engram_path, mtp_path=None, mtp_drafts=1, ctx=4096, threads=4, prefill_threads=0, engine_tag="v1.3.0", pin_non_experts=False, pin_experts_gb=0.0, expert_prefetch=True):
         self.binary = binary
         self.model_path = model_path
         self.engram_path = engram_path
+        self.mtp_path = mtp_path
+        self.mtp_available = bool(mtp_path and os.path.exists(mtp_path))
+        self.mtp_drafts = max(0, min(3, int(mtp_drafts))) if self.mtp_available else 0
         self.ctx = ctx
         self.threads = threads
         self.prefill_threads = max(threads, int(prefill_threads)) if prefill_threads else threads
@@ -77,6 +80,8 @@ class Qwen4Engine:
             cmd.extend(["--pin-experts-gb", f"{self.pin_experts_gb:.2f}"])
         if not self.expert_prefetch:
             cmd.append("--no-expert-prefetch")
+        if self.mtp_available and self.mtp_drafts > 0:
+            cmd.extend(["--mtp", self.mtp_path, "--mtp-drafts", str(self.mtp_drafts)])
         print(f"[server] Starting engine: {' '.join(cmd)}", flush=True)
         self.proc = subprocess.Popen(
             cmd,
@@ -95,9 +100,10 @@ class Qwen4Engine:
         self.ctx_used = 0
         self.last_rss = float(info.get("rss_gib", 0.0))
         self.prefill_threads = int(info.get("prefill_threads", self.prefill_threads))
-        print(f"[server] Engine ready! load={info['load_ms']:.0f}ms threads={self.threads}d/{self.prefill_threads}p pin={self.pin_non_experts} exp_pin={self.pin_experts_gb:.1f}G RSS={self.last_rss:.2f} GiB", flush=True)
+        mtp_str = f"{self.mtp_drafts}D" if (self.mtp_available and self.mtp_drafts > 0) else "OFF"
+        print(f"[server] Engine ready! load={info['load_ms']:.0f}ms threads={self.threads}d/{self.prefill_threads}p pin={self.pin_non_experts} exp_pin={self.pin_experts_gb:.1f}G mtp={mtp_str} RSS={self.last_rss:.2f} GiB", flush=True)
 
-    def reconfigure(self, pin_non_experts=None, pin_experts_gb=None, threads=None, prefill_threads=None, engine_tag=None):
+    def reconfigure(self, pin_non_experts=None, pin_experts_gb=None, threads=None, prefill_threads=None, mtp_drafts=None, engine_tag=None):
         with self.lock:
             if self.busy:
                 return False, "Engine is currently generating"
@@ -111,6 +117,8 @@ class Qwen4Engine:
                 self.prefill_threads = max(self.threads, min(16, int(prefill_threads)))
             elif self.prefill_threads < self.threads:
                 self.prefill_threads = self.threads
+            if mtp_drafts is not None and self.mtp_available:
+                self.mtp_drafts = max(0, min(3, int(mtp_drafts)))
             if engine_tag is not None:
                 self.engine_tag = str(engine_tag)
             self.close()
@@ -254,6 +262,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "threads": ENGINE.threads,
                     "prefill_threads": ENGINE.prefill_threads,
                     "pin_experts_gb": ENGINE.pin_experts_gb,
+                    "mtp_available": ENGINE.mtp_available,
+                    "mtp_enabled": bool(ENGINE.mtp_available and ENGINE.mtp_drafts > 0),
+                    "mtp_drafts": ENGINE.mtp_drafts,
                     "busy": ENGINE.busy,
                     "ctx_used": ENGINE.ctx_used,
                     "rss_gib": ENGINE.last_rss,
@@ -288,12 +299,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             exp_gb = req.get("pin_experts_gb", ENGINE.pin_experts_gb)
             threads = req.get("threads", ENGINE.threads)
             pf_threads = req.get("prefill_threads", ENGINE.prefill_threads)
+            mtp_drafts = req.get("mtp_drafts", ENGINE.mtp_drafts)
             tag = req.get("tag")
-            ok, res = ENGINE.reconfigure(pin_non_experts=pin, pin_experts_gb=exp_gb, threads=threads, prefill_threads=pf_threads, engine_tag=tag)
+            ok, res = ENGINE.reconfigure(pin_non_experts=pin, pin_experts_gb=exp_gb, threads=threads, prefill_threads=pf_threads, mtp_drafts=mtp_drafts, engine_tag=tag)
             if not ok:
                 self.send_json({"error": res}, status=409)
                 return
-            self.send_json({"ok": True, "engine": {**res, "tag": ENGINE.engine_tag, "threads": ENGINE.threads, "prefill_threads": ENGINE.prefill_threads, "pin_experts_gb": ENGINE.pin_experts_gb}})
+            self.send_json({"ok": True, "engine": {**res, "tag": ENGINE.engine_tag, "threads": ENGINE.threads, "prefill_threads": ENGINE.prefill_threads, "pin_experts_gb": ENGINE.pin_experts_gb, "mtp_available": ENGINE.mtp_available, "mtp_enabled": bool(ENGINE.mtp_available and ENGINE.mtp_drafts > 0), "mtp_drafts": ENGINE.mtp_drafts}})
             return
 
         if parsed.path == "/api/benchmarks/save":
@@ -375,11 +387,14 @@ def main():
     ap.add_argument("--port", type=int, default=8420)
     ap.add_argument("--model", default=os.path.join(ROOT_DIR, "weights", "model.q4bin"))
     ap.add_argument("--engram", default=os.path.join(ROOT_DIR, "weights", "model.engram"))
+    ap.add_argument("--mtp", default=os.path.join(ROOT_DIR, "weights", "model.mtp"), help="Optional blk.40 MTP drafter weights (auto-enabled if present)")
+    ap.add_argument("--mtp-drafts", type=int, default=1, help="MTP speculative draft count (0=OFF, 1..3, default=1)")
+    ap.add_argument("--no-mtp", action="store_true", help="Start with MTP speculative decoding disabled")
     ap.add_argument("--binary", default=os.path.join(ROOT_DIR, "qwen4"))
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--threads", type=int, default=0, help="Decode worker threads (0 = auto-detect Apple Silicon P-Cores)")
     ap.add_argument("--prefill-threads", type=int, default=0, help="Batched prefill threads (0 = auto hybrid P+E cores)")
-    ap.add_argument("--tag", default="v1.2.0", help="Engine version label for benchmark tracking")
+    ap.add_argument("--tag", default="v1.3.0", help="Engine version label for benchmark tracking")
     ap.add_argument("--pin-non-experts", action="store_true", help="Pin ~1.66 GiB always-active non-expert weights in anonymous RAM")
     ap.add_argument("--pin-experts-gb", type=float, default=0.0, help="Pin up to N GiB of 3D routed-expert layers (0..K-1) in anonymous RAM")
     ap.add_argument("--no-expert-prefetch", action="store_true", help="Disable post-router MADV_WILLNEED expert prefetching")
@@ -395,8 +410,10 @@ def main():
         prefill_threads = max(threads, min(16, p_cores + e_cores))
     else:
         prefill_threads = threads
+    mtp_drafts = 0 if args.no_mtp else args.mtp_drafts
     ENGINE = Qwen4Engine(
         args.binary, args.model, args.engram,
+        mtp_path=args.mtp, mtp_drafts=mtp_drafts,
         ctx=args.ctx, threads=threads, prefill_threads=prefill_threads, engine_tag=args.tag,
         pin_non_experts=args.pin_non_experts,
         pin_experts_gb=args.pin_experts_gb,

@@ -17,6 +17,9 @@ extern "C" {
 #define Q4ENG_VERSION      1U
 #define Q4ENG_HEADER_SIZE  4096U
 
+#define Q4MTP_MAGIC        0x544D3451U /* "Q4MT" little-endian (same q4bin_header_t layout, tok_size=0) */
+#define Q4MTP_VERSION      1U
+
 #define Q4_MAX_LAYERS      64
 #define Q4_MAX_PLE_NGRAM   8
 #define Q4_MAX_PLE_HEADS   32

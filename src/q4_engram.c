@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #define Q4_IO_ALIGN 4096U
+#define Q4_ENGRAM_MAX_ASYNC_BATCH 4
 
 struct q4_engram {
     int            fd;
@@ -27,8 +28,9 @@ struct q4_engram {
     int             pf_done;
     int             pf_shutdown;
     int             pf_err;
-    uint32_t        pf_rows[Q4_MAX_PLE_HEADS];
-    float          *pf_buf; /* ple_n_heads * ple_head_dim floats */
+    int             pf_n_tokens;
+    uint32_t        pf_rows[Q4_ENGRAM_MAX_ASYNC_BATCH * Q4_MAX_PLE_HEADS];
+    float          *pf_buf; /* Q4_ENGRAM_MAX_ASYNC_BATCH * ple_n_heads * ple_head_dim floats */
 
     /* Stats */
     double   total_wait_us;
@@ -117,23 +119,36 @@ static void *prefetch_worker(void *arg) {
             pthread_mutex_unlock(&eng->pf_mu);
             return NULL;
         }
-        uint32_t rows[Q4_MAX_PLE_HEADS];
+        uint32_t rows[Q4_ENGRAM_MAX_ASYNC_BATCH * Q4_MAX_PLE_HEADS];
         uint32_t n_heads = eng->hp.ple_n_heads;
-        memcpy(rows, eng->pf_rows, n_heads * sizeof(uint32_t));
+        uint32_t n_tok   = (uint32_t)eng->pf_n_tokens;
+        uint32_t n_rows  = n_tok * n_heads;
+        memcpy(rows, eng->pf_rows, n_rows * sizeof(uint32_t));
         eng->pf_has_req = 0;
         pthread_mutex_unlock(&eng->pf_mu);
 
         int err = 0;
-        for (uint32_t h = 0; h < n_heads; h++) {
-            if (read_single_row(eng, rows[h], eng->pf_buf + h * eng->hdr.row_dim) != 0) {
-                err = -1;
+        for (uint32_t h = 0; h < n_rows; h++) {
+            /* Deduplicate tiny B<=4 batch in-place (e.g., overlapping bigrams/trigrams!) */
+            int dup = -1;
+            for (uint32_t p = 0; p < h; p++) {
+                if (rows[p] == rows[h]) { dup = (int)p; break; }
+            }
+            if (dup >= 0) {
+                memcpy(eng->pf_buf + (size_t)h * eng->hdr.row_dim,
+                       eng->pf_buf + (size_t)dup * eng->hdr.row_dim,
+                       (size_t)eng->hdr.row_dim * sizeof(float));
+            } else {
+                if (read_single_row(eng, rows[h], eng->pf_buf + (size_t)h * eng->hdr.row_dim) != 0) {
+                    err = -1;
+                }
             }
         }
 
         pthread_mutex_lock(&eng->pf_mu);
         eng->pf_err = err;
         eng->pf_done = 1;
-        eng->total_reads += n_heads;
+        eng->total_reads += n_rows;
         pthread_cond_signal(&eng->pf_cv_done);
         pthread_mutex_unlock(&eng->pf_mu);
     }
@@ -176,7 +191,7 @@ q4_engram_t *q4_engram_open(const char *path, const q4_hparams_t *hp) {
     eng->fd  = fd;
     eng->hdr = hdr;
     eng->hp  = *hp;
-    eng->pf_buf = (float *)calloc((size_t)hp->ple_n_heads * hdr.row_dim, sizeof(float));
+    eng->pf_buf = (float *)calloc((size_t)Q4_ENGRAM_MAX_ASYNC_BATCH * hp->ple_n_heads * hdr.row_dim, sizeof(float));
     pthread_mutex_init(&eng->pf_mu, NULL);
     pthread_cond_init(&eng->pf_cv_req, NULL);
     pthread_cond_init(&eng->pf_cv_done, NULL);
@@ -226,6 +241,7 @@ void q4_engram_prefetch_async(
     uint32_t rows[Q4_MAX_PLE_HEADS];
     q4_engram_hash_rows(&eng->hp, tok_cur, tok_prev1, tok_prev2, rows);
     pthread_mutex_lock(&eng->pf_mu);
+    eng->pf_n_tokens = 1;
     memcpy(eng->pf_rows, rows, eng->hp.ple_n_heads * sizeof(uint32_t));
     eng->pf_done = 0;
     eng->pf_has_req = 1;
@@ -240,10 +256,37 @@ int q4_engram_prefetch_wait(q4_engram_t *eng, float *out_emb) {
         pthread_cond_wait(&eng->pf_cv_done, &eng->pf_mu);
     }
     int err = eng->pf_err;
-    memcpy(out_emb, eng->pf_buf, (size_t)eng->hp.ple_n_heads * eng->hdr.row_dim * sizeof(float));
+    memcpy(out_emb, eng->pf_buf, (size_t)eng->pf_n_tokens * eng->hp.ple_n_heads * eng->hdr.row_dim * sizeof(float));
     pthread_mutex_unlock(&eng->pf_mu);
     eng->total_wait_us += (now_us() - t0);
     return err;
+}
+
+void q4_engram_prefetch_batch_async(
+    q4_engram_t *eng,
+    const int32_t *tokens,
+    int n_tokens,
+    int32_t prev1_before_batch,
+    int32_t prev2_before_batch) {
+    if (!eng || n_tokens <= 0 || n_tokens > Q4_ENGRAM_MAX_ASYNC_BATCH) return;
+    uint32_t rows[Q4_ENGRAM_MAX_ASYNC_BATCH * Q4_MAX_PLE_HEADS];
+    const uint32_t n_heads = eng->hp.ple_n_heads;
+    for (int i = 0; i < n_tokens; i++) {
+        int32_t p1 = (i >= 1) ? tokens[i - 1] : prev1_before_batch;
+        int32_t p2 = (i >= 2) ? tokens[i - 2] : ((i == 1) ? prev1_before_batch : prev2_before_batch);
+        q4_engram_hash_rows(&eng->hp, tokens[i], p1, p2, rows + (size_t)i * n_heads);
+    }
+    pthread_mutex_lock(&eng->pf_mu);
+    eng->pf_n_tokens = n_tokens;
+    memcpy(eng->pf_rows, rows, (size_t)n_tokens * n_heads * sizeof(uint32_t));
+    eng->pf_done = 0;
+    eng->pf_has_req = 1;
+    pthread_cond_signal(&eng->pf_cv_req);
+    pthread_mutex_unlock(&eng->pf_mu);
+}
+
+int q4_engram_prefetch_batch_wait(q4_engram_t *eng, float *out_embs) {
+    return q4_engram_prefetch_wait(eng, out_embs);
 }
 
 /* Batch prefill reader: deduplicate + sort row IDs, read in parallel with 8 I/O threads */

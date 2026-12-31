@@ -22,6 +22,20 @@ static inline void get_scale_min_k4(int j, const uint8_t * restrict q, uint8_t *
     }
 }
 
+/* Branchless bulk unpack of all 8 scales & 8 mins of a Q4_K / Q5_K superblock (6 ALU ops, 0 branches!) */
+static inline void unpack_k4_scales(const uint8_t scales[12], uint8_t sc[8], uint8_t mn[8]) {
+    uint32_t u0, u1, u2;
+    memcpy(&u0, scales + 0, 4);
+    memcpy(&u1, scales + 4, 4);
+    memcpy(&u2, scales + 8, 4);
+    uint32_t sc_lo = u0 & 0x3f3f3f3fU;
+    uint32_t mn_lo = u1 & 0x3f3f3f3fU;
+    uint32_t sc_hi = (u2 & 0x0f0f0f0fU) | ((u0 >> 2) & 0x30303030U);
+    uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fU) | ((u1 >> 2) & 0x30303030U);
+    memcpy(sc + 0, &sc_lo, 4); memcpy(sc + 4, &sc_hi, 4);
+    memcpy(mn + 0, &mn_lo, 4); memcpy(mn + 4, &mn_hi, 4);
+}
+
 /* ----------------------------------------------------------------------------
  * Activation Quantization (NEON accelerated)
  * ---------------------------------------------------------------------------- */
@@ -650,15 +664,22 @@ static inline void vec_dot_q4_k_4row(
     float32x4_t sumf = vdupq_n_f32(0.0f);
 
     for (int i = 0; i < nb; i++) {
-        if (i + 1 < nb) {
-            __builtin_prefetch(&r0[i + 1], 0, 1);
-            __builtin_prefetch(&r1[i + 1], 0, 1);
-            __builtin_prefetch(&r2[i + 1], 0, 1);
-            __builtin_prefetch(&r3[i + 1], 0, 1);
+        if (i + 2 < nb) {
+            __builtin_prefetch(&r0[i + 2], 0, 1);
+            __builtin_prefetch(&r1[i + 2], 0, 1);
+            __builtin_prefetch(&r2[i + 2], 0, 1);
+            __builtin_prefetch(&r3[i + 2], 0, 1);
         }
         const float xd = x[i].d;
         const float32x4_t dv  = vmulq_n_f32(neon_load_4_fp16(r0[i].d,    r1[i].d,    r2[i].d,    r3[i].d),    xd);
         const float32x4_t dmv = vmulq_n_f32(neon_load_4_fp16(r0[i].dmin, r1[i].dmin, r2[i].dmin, r3[i].dmin), xd);
+
+        uint8_t s0[8], m0[8], s1[8], m1[8], s2[8], m2[8], s3[8], m3[8];
+        unpack_k4_scales(r0[i].scales, s0, m0);
+        unpack_k4_scales(r1[i].scales, s1, m1);
+        unpack_k4_scales(r2[i].scales, s2, m2);
+        unpack_k4_scales(r3[i].scales, s3, m3);
+
         const int8_t *q8 = x[i].qs;
         int32x4_t sum_i = vdupq_n_s32(0);
         int32x4_t sum_m = vdupq_n_s32(0);
@@ -672,10 +693,9 @@ static inline void vec_dot_q4_k_4row(
 
             const int32_t bs_lo = (int32_t)x[i].bsums[4 * j + 0] + (int32_t)x[i].bsums[4 * j + 1];
             const int32_t bs_hi = (int32_t)x[i].bsums[4 * j + 2] + (int32_t)x[i].bsums[4 * j + 3];
+            const int j2 = 2 * j;
 
-            #define Q4K_ROW(R, al, ah, sc1_, sc2_, m1_, m2_) do { \
-                get_scale_min_k4(2 * j + 0, (R)[i].scales, &sc1_, &m1_); \
-                get_scale_min_k4(2 * j + 1, (R)[i].scales, &sc2_, &m2_); \
+            #define Q4K_ROW(R, al, ah) do { \
                 uint8x16_t b0_ = vld1q_u8((R)[i].qs + 32 * j +  0); \
                 uint8x16_t b1_ = vld1q_u8((R)[i].qs + 32 * j + 16); \
                 al = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(b0_, m4b)), x0), vreinterpretq_s8_u8(vandq_u8(b1_, m4b)), x1); \
@@ -683,22 +703,21 @@ static inline void vec_dot_q4_k_4row(
             } while (0)
 
             int32x4_t a0l, a0h, a1l, a1h, a2l, a2h, a3l, a3h;
-            uint8_t s0a, s0b, m0a, m0b, s1a, s1b, m1a, m1b, s2a, s2b, m2a, m2b, s3a, s3b, m3a, m3b;
-            Q4K_ROW(r0, a0l, a0h, s0a, s0b, m0a, m0b);
-            Q4K_ROW(r1, a1l, a1h, s1a, s1b, m1a, m1b);
-            Q4K_ROW(r2, a2l, a2h, s2a, s2b, m2a, m2b);
-            Q4K_ROW(r3, a3l, a3h, s3a, s3b, m3a, m3b);
+            Q4K_ROW(r0, a0l, a0h);
+            Q4K_ROW(r1, a1l, a1h);
+            Q4K_ROW(r2, a2l, a2h);
+            Q4K_ROW(r3, a3l, a3h);
             #undef Q4K_ROW
 
-            int32_t sca[4] = { s0a, s1a, s2a, s3a };
-            int32_t scb[4] = { s0b, s1b, s2b, s3b };
-            int32_t m_acc[4] = {
-                m0a * bs_lo + m0b * bs_hi, m1a * bs_lo + m1b * bs_hi,
-                m2a * bs_lo + m2b * bs_hi, m3a * bs_lo + m3b * bs_hi,
-            };
-            sum_i = vmlaq_s32(sum_i, neon_hsum4_s32(a0l, a1l, a2l, a3l), vld1q_s32(sca));
-            sum_i = vmlaq_s32(sum_i, neon_hsum4_s32(a0h, a1h, a2h, a3h), vld1q_s32(scb));
-            sum_m = vaddq_s32(sum_m, vld1q_s32(m_acc));
+            int32x4_t vsca = { (int32_t)s0[j2],     (int32_t)s1[j2],     (int32_t)s2[j2],     (int32_t)s3[j2]     };
+            int32x4_t vscb = { (int32_t)s0[j2 + 1], (int32_t)s1[j2 + 1], (int32_t)s2[j2 + 1], (int32_t)s3[j2 + 1] };
+            int32x4_t vma  = { (int32_t)m0[j2],     (int32_t)m1[j2],     (int32_t)m2[j2],     (int32_t)m3[j2]     };
+            int32x4_t vmb  = { (int32_t)m0[j2 + 1], (int32_t)m1[j2 + 1], (int32_t)m2[j2 + 1], (int32_t)m3[j2 + 1] };
+
+            sum_i = vmlaq_s32(sum_i, neon_hsum4_s32(a0l, a1l, a2l, a3l), vsca);
+            sum_i = vmlaq_s32(sum_i, neon_hsum4_s32(a0h, a1h, a2h, a3h), vscb);
+            sum_m = vmlaq_n_s32(sum_m, vma, bs_lo);
+            sum_m = vmlaq_n_s32(sum_m, vmb, bs_hi);
         }
         sumf = vfmaq_f32(sumf, vcvtq_f32_s32(sum_i), dv);
         sumf = vfmsq_f32(sumf, vcvtq_f32_s32(sum_m), dmv);
@@ -720,15 +739,22 @@ static inline void vec_dot_q5_k_4row(
     float32x4_t sumf = vdupq_n_f32(0.0f);
 
     for (int i = 0; i < nb; i++) {
-        if (i + 1 < nb) {
-            __builtin_prefetch(&r0[i + 1], 0, 1);
-            __builtin_prefetch(&r1[i + 1], 0, 1);
-            __builtin_prefetch(&r2[i + 1], 0, 1);
-            __builtin_prefetch(&r3[i + 1], 0, 1);
+        if (i + 2 < nb) {
+            __builtin_prefetch(&r0[i + 2], 0, 1);
+            __builtin_prefetch(&r1[i + 2], 0, 1);
+            __builtin_prefetch(&r2[i + 2], 0, 1);
+            __builtin_prefetch(&r3[i + 2], 0, 1);
         }
         const float xd = x[i].d;
         const float32x4_t dv  = vmulq_n_f32(neon_load_4_fp16(r0[i].d,    r1[i].d,    r2[i].d,    r3[i].d),    xd);
         const float32x4_t dmv = vmulq_n_f32(neon_load_4_fp16(r0[i].dmin, r1[i].dmin, r2[i].dmin, r3[i].dmin), xd);
+
+        uint8_t s0[8], m0[8], s1[8], m1[8], s2[8], m2[8], s3[8], m3[8];
+        unpack_k4_scales(r0[i].scales, s0, m0);
+        unpack_k4_scales(r1[i].scales, s1, m1);
+        unpack_k4_scales(r2[i].scales, s2, m2);
+        unpack_k4_scales(r3[i].scales, s3, m3);
+
         const int8_t *q8 = x[i].qs;
         int32x4_t sum_i = vdupq_n_s32(0);
         int32x4_t sum_m = vdupq_n_s32(0);
@@ -737,7 +763,6 @@ static inline void vec_dot_q5_k_4row(
         uint8x16_t h10 = vld1q_u8(r1[i].qh), h11 = vld1q_u8(r1[i].qh + 16);
         uint8x16_t h20 = vld1q_u8(r2[i].qh), h21 = vld1q_u8(r2[i].qh + 16);
         uint8x16_t h30 = vld1q_u8(r3[i].qh), h31 = vld1q_u8(r3[i].qh + 16);
-        uint8_t u1 = 1, u2 = 2;
 
         for (int j = 0; j < 4; j++) {
             const int8x16_t x0 = vld1q_s8(q8 +  0);
@@ -746,42 +771,40 @@ static inline void vec_dot_q5_k_4row(
             const int8x16_t x3 = vld1q_s8(q8 + 48);
             q8 += 64;
 
-            const uint8x16_t hm1 = vdupq_n_u8(u1);
-            const uint8x16_t hm2 = vdupq_n_u8(u2);
             const int32_t bs_lo = (int32_t)x[i].bsums[4 * j + 0] + (int32_t)x[i].bsums[4 * j + 1];
             const int32_t bs_hi = (int32_t)x[i].bsums[4 * j + 2] + (int32_t)x[i].bsums[4 * j + 3];
+            const int j2 = 2 * j;
 
-            #define Q5K_ROW(R, H0, H1, al, ah, sc1_, sc2_, m1_, m2_) do { \
-                get_scale_min_k4(2 * j + 0, (R)[i].scales, &sc1_, &m1_); \
-                get_scale_min_k4(2 * j + 1, (R)[i].scales, &sc2_, &m2_); \
+            /* Extract bit 0 into bit 4 (<<4 & 16) and bit 1 into bit 4 (<<3 & 16), then shift right by 2! */
+            #define Q5K_ROW(R, H0, H1, al, ah) do { \
                 uint8x16_t b0_ = vld1q_u8((R)[i].qs + 32 * j +  0); \
                 uint8x16_t b1_ = vld1q_u8((R)[i].qs + 32 * j + 16); \
-                int8x16_t l0_ = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b0_, m4b), vandq_u8(vtstq_u8(H0, hm1), v16))); \
-                int8x16_t l1_ = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b1_, m4b), vandq_u8(vtstq_u8(H1, hm1), v16))); \
-                int8x16_t k0_ = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b0_, 4), vandq_u8(vtstq_u8(H0, hm2), v16))); \
-                int8x16_t k1_ = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b1_, 4), vandq_u8(vtstq_u8(H1, hm2), v16))); \
+                int8x16_t l0_ = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b0_, m4b), vandq_u8(vshlq_n_u8(H0, 4), v16))); \
+                int8x16_t l1_ = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b1_, m4b), vandq_u8(vshlq_n_u8(H1, 4), v16))); \
+                int8x16_t k0_ = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b0_, 4), vandq_u8(vshlq_n_u8(H0, 3), v16))); \
+                int8x16_t k1_ = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b1_, 4), vandq_u8(vshlq_n_u8(H1, 3), v16))); \
+                H0 = vshrq_n_u8(H0, 2); \
+                H1 = vshrq_n_u8(H1, 2); \
                 al = vdotq_s32(vdotq_s32(vdupq_n_s32(0), l0_, x0), l1_, x1); \
                 ah = vdotq_s32(vdotq_s32(vdupq_n_s32(0), k0_, x2), k1_, x3); \
             } while (0)
 
             int32x4_t a0l, a0h, a1l, a1h, a2l, a2h, a3l, a3h;
-            uint8_t s0a, s0b, m0a, m0b, s1a, s1b, m1a, m1b, s2a, s2b, m2a, m2b, s3a, s3b, m3a, m3b;
-            Q5K_ROW(r0, h00, h01, a0l, a0h, s0a, s0b, m0a, m0b);
-            Q5K_ROW(r1, h10, h11, a1l, a1h, s1a, s1b, m1a, m1b);
-            Q5K_ROW(r2, h20, h21, a2l, a2h, s2a, s2b, m2a, m2b);
-            Q5K_ROW(r3, h30, h31, a3l, a3h, s3a, s3b, m3a, m3b);
+            Q5K_ROW(r0, h00, h01, a0l, a0h);
+            Q5K_ROW(r1, h10, h11, a1l, a1h);
+            Q5K_ROW(r2, h20, h21, a2l, a2h);
+            Q5K_ROW(r3, h30, h31, a3l, a3h);
             #undef Q5K_ROW
 
-            int32_t sca[4] = { s0a, s1a, s2a, s3a };
-            int32_t scb[4] = { s0b, s1b, s2b, s3b };
-            int32_t m_acc[4] = {
-                m0a * bs_lo + m0b * bs_hi, m1a * bs_lo + m1b * bs_hi,
-                m2a * bs_lo + m2b * bs_hi, m3a * bs_lo + m3b * bs_hi,
-            };
-            sum_i = vmlaq_s32(sum_i, neon_hsum4_s32(a0l, a1l, a2l, a3l), vld1q_s32(sca));
-            sum_i = vmlaq_s32(sum_i, neon_hsum4_s32(a0h, a1h, a2h, a3h), vld1q_s32(scb));
-            sum_m = vaddq_s32(sum_m, vld1q_s32(m_acc));
-            u1 <<= 2; u2 <<= 2;
+            int32x4_t vsca = { (int32_t)s0[j2],     (int32_t)s1[j2],     (int32_t)s2[j2],     (int32_t)s3[j2]     };
+            int32x4_t vscb = { (int32_t)s0[j2 + 1], (int32_t)s1[j2 + 1], (int32_t)s2[j2 + 1], (int32_t)s3[j2 + 1] };
+            int32x4_t vma  = { (int32_t)m0[j2],     (int32_t)m1[j2],     (int32_t)m2[j2],     (int32_t)m3[j2]     };
+            int32x4_t vmb  = { (int32_t)m0[j2 + 1], (int32_t)m1[j2 + 1], (int32_t)m2[j2 + 1], (int32_t)m3[j2 + 1] };
+
+            sum_i = vmlaq_s32(sum_i, neon_hsum4_s32(a0l, a1l, a2l, a3l), vsca);
+            sum_i = vmlaq_s32(sum_i, neon_hsum4_s32(a0h, a1h, a2h, a3h), vscb);
+            sum_m = vmlaq_n_s32(sum_m, vma, bs_lo);
+            sum_m = vmlaq_n_s32(sum_m, vmb, bs_hi);
         }
         sumf = vfmaq_f32(sumf, vcvtq_f32_s32(sum_i), dv);
         sumf = vfmsq_f32(sumf, vcvtq_f32_s32(sum_m), dmv);
@@ -804,11 +827,11 @@ static inline void vec_dot_q6_k_4row(
     float32x4_t sumf = vdupq_n_f32(0.0f);
 
     for (int i = 0; i < nb; i++) {
-        if (i + 1 < nb) {
-            __builtin_prefetch(&r0[i + 1], 0, 1);
-            __builtin_prefetch(&r1[i + 1], 0, 1);
-            __builtin_prefetch(&r2[i + 1], 0, 1);
-            __builtin_prefetch(&r3[i + 1], 0, 1);
+        if (i + 2 < nb) {
+            __builtin_prefetch(&r0[i + 2], 0, 1);
+            __builtin_prefetch(&r1[i + 2], 0, 1);
+            __builtin_prefetch(&r2[i + 2], 0, 1);
+            __builtin_prefetch(&r3[i + 2], 0, 1);
         }
         const float32x4_t dv = vmulq_n_f32(neon_load_4_fp16(r0[i].d, r1[i].d, r2[i].d, r3[i].d), x[i].d);
         const int8_t *q8 = x[i].qs;
@@ -816,6 +839,10 @@ static inline void vec_dot_q6_k_4row(
 
         for (int n = 0; n < 2; n++) {
             const int qlo = n * 64, qho = n * 32, sco = n * 8;
+            const int8_t *sc0 = r0[i].scales + sco;
+            const int8_t *sc1 = r1[i].scales + sco;
+            const int8_t *sc2 = r2[i].scales + sco;
+            const int8_t *sc3 = r3[i].scales + sco;
             for (int is = 0; is < 2; is++) {
                 const int off = is * 16;
                 const int8x16_t x1 = vld1q_s8(q8 +  0 + off);
@@ -844,21 +871,68 @@ static inline void vec_dot_q6_k_4row(
                 Q6K_ROW(r3, a31, a32, a33, a34);
                 #undef Q6K_ROW
 
-                int32_t s0[4] = { r0[i].scales[sco+is+0], r1[i].scales[sco+is+0], r2[i].scales[sco+is+0], r3[i].scales[sco+is+0] };
-                int32_t s2[4] = { r0[i].scales[sco+is+2], r1[i].scales[sco+is+2], r2[i].scales[sco+is+2], r3[i].scales[sco+is+2] };
-                int32_t s4[4] = { r0[i].scales[sco+is+4], r1[i].scales[sco+is+4], r2[i].scales[sco+is+4], r3[i].scales[sco+is+4] };
-                int32_t s6[4] = { r0[i].scales[sco+is+6], r1[i].scales[sco+is+6], r2[i].scales[sco+is+6], r3[i].scales[sco+is+6] };
+                int32x4_t vs0 = { sc0[is+0], sc1[is+0], sc2[is+0], sc3[is+0] };
+                int32x4_t vs2 = { sc0[is+2], sc1[is+2], sc2[is+2], sc3[is+2] };
+                int32x4_t vs4 = { sc0[is+4], sc1[is+4], sc2[is+4], sc3[is+4] };
+                int32x4_t vs6 = { sc0[is+6], sc1[is+6], sc2[is+6], sc3[is+6] };
 
-                isum = vmlaq_s32(isum, neon_hsum4_s32(a01, a11, a21, a31), vld1q_s32(s0));
-                isum = vmlaq_s32(isum, neon_hsum4_s32(a02, a12, a22, a32), vld1q_s32(s2));
-                isum = vmlaq_s32(isum, neon_hsum4_s32(a03, a13, a23, a33), vld1q_s32(s4));
-                isum = vmlaq_s32(isum, neon_hsum4_s32(a04, a14, a24, a34), vld1q_s32(s6));
+                isum = vmlaq_s32(isum, neon_hsum4_s32(a01, a11, a21, a31), vs0);
+                isum = vmlaq_s32(isum, neon_hsum4_s32(a02, a12, a22, a32), vs2);
+                isum = vmlaq_s32(isum, neon_hsum4_s32(a03, a13, a23, a33), vs4);
+                isum = vmlaq_s32(isum, neon_hsum4_s32(a04, a14, a24, a34), vs6);
             }
             q8 += 128;
         }
         sumf = vfmaq_f32(sumf, vcvtq_f32_s32(isum), dv);
     }
     vst1q_f32(out, sumf);
+}
+
+/* 4-row NEON F32 x F32 dot product (reuses x in registers across 4 rows — accelerates MoE router!) */
+static inline void vec_dot_f32_4row(
+    int k,
+    const float * restrict r0,
+    const float * restrict r1,
+    const float * restrict r2,
+    const float * restrict r3,
+    const float * restrict x,
+    float out[4]) {
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f);
+    float32x4_t a3 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f);
+    float32x4_t b1 = vdupq_n_f32(0.0f);
+    float32x4_t b2 = vdupq_n_f32(0.0f);
+    float32x4_t b3 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 7 < k; i += 8) {
+        float32x4_t x0 = vld1q_f32(x + i + 0);
+        float32x4_t x1 = vld1q_f32(x + i + 4);
+        a0 = vfmaq_f32(a0, vld1q_f32(r0 + i + 0), x0);
+        a1 = vfmaq_f32(a1, vld1q_f32(r1 + i + 0), x0);
+        a2 = vfmaq_f32(a2, vld1q_f32(r2 + i + 0), x0);
+        a3 = vfmaq_f32(a3, vld1q_f32(r3 + i + 0), x0);
+        b0 = vfmaq_f32(b0, vld1q_f32(r0 + i + 4), x1);
+        b1 = vfmaq_f32(b1, vld1q_f32(r1 + i + 4), x1);
+        b2 = vfmaq_f32(b2, vld1q_f32(r2 + i + 4), x1);
+        b3 = vfmaq_f32(b3, vld1q_f32(r3 + i + 4), x1);
+    }
+    a0 = vaddq_f32(a0, b0);
+    a1 = vaddq_f32(a1, b1);
+    a2 = vaddq_f32(a2, b2);
+    a3 = vaddq_f32(a3, b3);
+    float32x4_t s01 = vpaddq_f32(a0, a1);
+    float32x4_t s23 = vpaddq_f32(a2, a3);
+    float32x4_t sum = vpaddq_f32(s01, s23);
+    vst1q_f32(out, sum);
+    for (; i < k; i++) {
+        float xv = x[i];
+        out[0] += r0[i] * xv;
+        out[1] += r1[i] * xv;
+        out[2] += r2[i] * xv;
+        out[3] += r3[i] * xv;
+    }
 }
 
 /* Dispatch 4 arbitrary row pointers of any quantized dtype into out[4] */
@@ -919,10 +993,8 @@ static inline void vec_dot_4row_dispatch(
             out[3] = q4_vec_dot_f16(K, (const uint16_t *)p3, x_f32);
             return;
         case Q4_DTYPE_F32:
-            out[0] = q4_vec_dot_f32(K, (const float *)p0, x_f32);
-            out[1] = q4_vec_dot_f32(K, (const float *)p1, x_f32);
-            out[2] = q4_vec_dot_f32(K, (const float *)p2, x_f32);
-            out[3] = q4_vec_dot_f32(K, (const float *)p3, x_f32);
+            vec_dot_f32_4row(K, (const float *)p0, (const float *)p1,
+                                (const float *)p2, (const float *)p3, x_f32, out);
             return;
         default:
             out[0] = out[1] = out[2] = out[3] = 0.0f;
@@ -1533,6 +1605,90 @@ void q4_matvec(
     q4_matvec_prequant(pool, dtype, W, x, q80, q8k, y, N, K);
 }
 
+/* Fused parallel Hyper-Connection up-projection + NEON sigmoid + stream mix in ONE barrier! */
+typedef struct {
+    q4_dtype_t             dtype;
+    const uint8_t         *W_up;
+    const float           *x_f32;
+    const q4_block_q8_0_t *x_q8_0;
+    const q4_block_q8_k_t *x_q8_k;
+    const float           *xn;
+    float                 *out_mixed;
+    int                    hc;
+    int                    H;
+    int                    lr;
+    size_t                 row_bytes;
+} q4_hc_up_ctx_t;
+
+static void hc_up_mix_worker(int tid, int n_threads, void *arg) {
+    const q4_hc_up_ctx_t *c = (const q4_hc_up_ctx_t *)arg;
+    const int hc = c->hc;
+    const int H  = c->H;
+    const int lr = c->lr;
+    const size_t rb = c->row_bytes;
+    const size_t stream_w_bytes = (size_t)H * rb;
+    const float inv_hc = 1.0f / (float)hc;
+    const float32x4_t vinv = vdupq_n_f32(inv_hc);
+
+    int d0 = ((H / 4) * tid / n_threads) * 4;
+    int d1 = (tid + 1 == n_threads) ? H : (((H / 4) * (tid + 1) / n_threads) * 4);
+
+    int d = d0;
+    for (; d + 3 < d1; d += 4) {
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        const uint8_t *wp = c->W_up + (size_t)d * rb;
+        const float   *xp = c->xn + d;
+        for (int s = 0; s < hc; s++, wp += stream_w_bytes, xp += H) {
+            float g4[4];
+            vec_dot_4row_dispatch(c->dtype, lr, wp, wp + rb, wp + 2 * rb, wp + 3 * rb,
+                                  c->x_f32, c->x_q8_0, c->x_q8_k, g4);
+            acc = vfmaq_f32(acc, vld1q_f32(xp), q4_neon_sigmoid(vld1q_f32(g4)));
+        }
+        vst1q_f32(c->out_mixed + d, vmulq_f32(acc, vinv));
+    }
+    for (; d < d1; d++) {
+        float acc = 0.0f;
+        const uint8_t *wp = c->W_up + (size_t)d * rb;
+        const float   *xp = c->xn + d;
+        for (int s = 0; s < hc; s++, wp += stream_w_bytes, xp += H) {
+            float g4[4];
+            vec_dot_4row_dispatch(c->dtype, lr, wp, wp, wp, wp, c->x_f32, c->x_q8_0, c->x_q8_k, g4);
+            acc += (*xp) * (1.0f / (1.0f + expf(-g4[0])));
+        }
+        c->out_mixed[d] = acc * inv_hc;
+    }
+}
+
+void q4_hc_up_sigmoid_mix(
+    q4_pool_t *pool,
+    q4_dtype_t dtype,
+    const void * restrict W_up,
+    const float * restrict x_f32,
+    const q4_block_q8_0_t * restrict x_q8_0,
+    const q4_block_q8_k_t * restrict x_q8_k,
+    const float * restrict xn,
+    float * restrict out_mixed,
+    int hc, int H, int lr) {
+    q4_hc_up_ctx_t ctx = {
+        .dtype     = dtype,
+        .W_up      = (const uint8_t *)W_up,
+        .x_f32     = x_f32,
+        .x_q8_0    = x_q8_0,
+        .x_q8_k    = x_q8_k,
+        .xn        = xn,
+        .out_mixed = out_mixed,
+        .hc        = hc,
+        .H         = H,
+        .lr        = lr,
+        .row_bytes = q4_row_bytes(dtype, (uint64_t)lr),
+    };
+    if (!pool || H < 64) {
+        hc_up_mix_worker(0, 1, &ctx);
+    } else {
+        q4_pool_run(pool, hc_up_mix_worker, &ctx);
+    }
+}
+
 /* ============================================================================
  * Batched Prefill GEMM Kernels (1-Row x 4-Token Unpack-Once NEON DotProd
  *                               + 2-Row x 4-Token ARMv8.6 I8MM vmmlaq_s32)
@@ -1734,6 +1890,7 @@ static inline void vec_dot_q4_k_1x4(
     float32x4_t sumf = vdupq_n_f32(0.0f);
 
     for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) __builtin_prefetch(&w[i + 2], 0, 1);
         const float wd    = q4_fp16_to_fp32(w[i].d);
         const float wdmin = q4_fp16_to_fp32(w[i].dmin);
         const float xd_arr[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
@@ -1742,12 +1899,10 @@ static inline void vec_dot_q4_k_1x4(
         const int8_t *p0 = x0[i].qs, *p1 = x1[i].qs, *p2 = x2[i].qs, *p3 = x3[i].qs;
         int32x4_t sum_i = vdupq_n_s32(0);
         int32x4_t sum_m = vdupq_n_s32(0);
-        uint8_t sc1, m1, sc2, m2;
+        uint8_t sc[8], mn[8];
+        unpack_k4_scales(w[i].scales, sc, mn);
 
         for (int j = 0; j < 4; j++) {
-            get_scale_min_k4(2 * j + 0, w[i].scales, &sc1, &m1);
-            get_scale_min_k4(2 * j + 1, w[i].scales, &sc2, &m2);
-
             uint8x16_t b0 = vld1q_u8(q4 +  0);
             uint8x16_t b1 = vld1q_u8(q4 + 16);
             int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(b0, m4b));
@@ -1765,8 +1920,8 @@ static inline void vec_dot_q4_k_1x4(
             int32x4_t h2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(p2 + 32)), hi1, vld1q_s8(p2 + 48));
             int32x4_t h3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(p3 + 32)), hi1, vld1q_s8(p3 + 48));
 
-            sum_i = vmlaq_n_s32(sum_i, neon_hsum4_s32(l0, l1, l2, l3), (int32_t)sc1);
-            sum_i = vmlaq_n_s32(sum_i, neon_hsum4_s32(h0, h1, h2, h3), (int32_t)sc2);
+            sum_i = vmlaq_n_s32(sum_i, neon_hsum4_s32(l0, l1, l2, l3), (int32_t)sc[2 * j + 0]);
+            sum_i = vmlaq_n_s32(sum_i, neon_hsum4_s32(h0, h1, h2, h3), (int32_t)sc[2 * j + 1]);
 
             int32_t bs_lo[4] = {
                 x0[i].bsums[4*j+0] + x0[i].bsums[4*j+1],
@@ -1780,8 +1935,8 @@ static inline void vec_dot_q4_k_1x4(
                 x2[i].bsums[4*j+2] + x2[i].bsums[4*j+3],
                 x3[i].bsums[4*j+2] + x3[i].bsums[4*j+3],
             };
-            sum_m = vmlaq_n_s32(sum_m, vld1q_s32(bs_lo), (int32_t)m1);
-            sum_m = vmlaq_n_s32(sum_m, vld1q_s32(bs_hi), (int32_t)m2);
+            sum_m = vmlaq_n_s32(sum_m, vld1q_s32(bs_lo), (int32_t)mn[2 * j + 0]);
+            sum_m = vmlaq_n_s32(sum_m, vld1q_s32(bs_hi), (int32_t)mn[2 * j + 1]);
 
             q4 += 32;
             p0 += 64; p1 += 64; p2 += 64; p3 += 64;
@@ -1806,6 +1961,7 @@ static inline void vec_dot_q5_k_1x4(
     float32x4_t sumf = vdupq_n_f32(0.0f);
 
     for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) __builtin_prefetch(&w[i + 2], 0, 1);
         const float wd    = q4_fp16_to_fp32(w[i].d);
         const float wdmin = q4_fp16_to_fp32(w[i].dmin);
         const float xd_arr[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
@@ -1816,20 +1972,18 @@ static inline void vec_dot_q5_k_1x4(
         const int8_t *p0 = x0[i].qs, *p1 = x1[i].qs, *p2 = x2[i].qs, *p3 = x3[i].qs;
         int32x4_t sum_i = vdupq_n_s32(0);
         int32x4_t sum_m = vdupq_n_s32(0);
-        uint8_t sc1, m1, sc2, m2;
-        uint8_t u1 = 1, u2 = 2;
+        uint8_t sc[8], mn[8];
+        unpack_k4_scales(w[i].scales, sc, mn);
 
         for (int j = 0; j < 4; j++) {
-            get_scale_min_k4(2 * j + 0, w[i].scales, &sc1, &m1);
-            get_scale_min_k4(2 * j + 1, w[i].scales, &sc2, &m2);
-
             uint8x16_t b0 = vld1q_u8(ql +  0);
             uint8x16_t b1 = vld1q_u8(ql + 16);
-            uint8x16_t hm1 = vdupq_n_u8(u1), hm2 = vdupq_n_u8(u2);
-            int8x16_t lo0 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b0, m4b), vandq_u8(vtstq_u8(h0, hm1), c16)));
-            int8x16_t lo1 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b1, m4b), vandq_u8(vtstq_u8(h1, hm1), c16)));
-            int8x16_t hi0 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b0, 4), vandq_u8(vtstq_u8(h0, hm2), c16)));
-            int8x16_t hi1 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b1, 4), vandq_u8(vtstq_u8(h1, hm2), c16)));
+            int8x16_t lo0 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b0, m4b), vandq_u8(vshlq_n_u8(h0, 4), c16)));
+            int8x16_t lo1 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b1, m4b), vandq_u8(vshlq_n_u8(h1, 4), c16)));
+            int8x16_t hi0 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b0, 4), vandq_u8(vshlq_n_u8(h0, 3), c16)));
+            int8x16_t hi1 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b1, 4), vandq_u8(vshlq_n_u8(h1, 3), c16)));
+            h0 = vshrq_n_u8(h0, 2);
+            h1 = vshrq_n_u8(h1, 2);
 
             int32x4_t l0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(p0 +  0)), lo1, vld1q_s8(p0 + 16));
             int32x4_t l1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(p1 +  0)), lo1, vld1q_s8(p1 + 16));
@@ -1841,8 +1995,8 @@ static inline void vec_dot_q5_k_1x4(
             int32x4_t r2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(p2 + 32)), hi1, vld1q_s8(p2 + 48));
             int32x4_t r3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(p3 + 32)), hi1, vld1q_s8(p3 + 48));
 
-            sum_i = vmlaq_n_s32(sum_i, neon_hsum4_s32(l0, l1, l2, l3), (int32_t)sc1);
-            sum_i = vmlaq_n_s32(sum_i, neon_hsum4_s32(r0, r1, r2, r3), (int32_t)sc2);
+            sum_i = vmlaq_n_s32(sum_i, neon_hsum4_s32(l0, l1, l2, l3), (int32_t)sc[2 * j + 0]);
+            sum_i = vmlaq_n_s32(sum_i, neon_hsum4_s32(r0, r1, r2, r3), (int32_t)sc[2 * j + 1]);
 
             int32_t bs_lo[4] = {
                 x0[i].bsums[4*j+0] + x0[i].bsums[4*j+1],
@@ -1856,12 +2010,11 @@ static inline void vec_dot_q5_k_1x4(
                 x2[i].bsums[4*j+2] + x2[i].bsums[4*j+3],
                 x3[i].bsums[4*j+2] + x3[i].bsums[4*j+3],
             };
-            sum_m = vmlaq_n_s32(sum_m, vld1q_s32(bs_lo), (int32_t)m1);
-            sum_m = vmlaq_n_s32(sum_m, vld1q_s32(bs_hi), (int32_t)m2);
+            sum_m = vmlaq_n_s32(sum_m, vld1q_s32(bs_lo), (int32_t)mn[2 * j + 0]);
+            sum_m = vmlaq_n_s32(sum_m, vld1q_s32(bs_hi), (int32_t)mn[2 * j + 1]);
 
             ql += 32;
             p0 += 64; p1 += 64; p2 += 64; p3 += 64;
-            u1 <<= 2; u2 <<= 2;
         }
         sumf = vfmaq_f32(sumf, vcvtq_f32_s32(sum_i), vmulq_n_f32(xd, wd));
         sumf = vfmsq_f32(sumf, vcvtq_f32_s32(sum_m), vmulq_n_f32(xd, wdmin));
@@ -2088,72 +2241,291 @@ static inline void vec_dot_f32_1x4(
     out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
 }
 
-static inline void vec_dot_1x4_dispatch(
+/* Dedicated unpack-once 1x2 and 1x3 NEON DotProd kernels for B=2 (MTP 1D) & B=3 (MTP 2D)
+ * Unpacks every weight block ONCE from RAM instead of 2x/3x, slashing verify bandwidth & CPU! */
+static inline void vec_dot_q4_k_1x2(
+    int k, const q4_block_q4_k_t * restrict w,
+    const q4_block_q8_k_t * restrict x0, const q4_block_q8_k_t * restrict x1, float out[2]) {
+    const int nb = k / QK_K;
+    const uint8x16_t m4b = vdupq_n_u8(0x0F);
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) __builtin_prefetch(&w[i + 2], 0, 1);
+        const float wd = q4_fp16_to_fp32(w[i].d), wdmin = q4_fp16_to_fp32(w[i].dmin);
+        const uint8_t *q4 = w[i].qs;
+        const int8_t *p0 = x0[i].qs, *p1 = x1[i].qs;
+        int32_t si0 = 0, si1 = 0, sm0 = 0, sm1 = 0;
+        uint8_t sc[8], mn[8];
+        unpack_k4_scales(w[i].scales, sc, mn);
+        for (int j = 0; j < 4; j++) {
+            uint8x16_t b0 = vld1q_u8(q4 + 0), b1 = vld1q_u8(q4 + 16);
+            int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(b0, m4b));
+            int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(b1, m4b));
+            int8x16_t hi0 = vreinterpretq_s8_u8(vshrq_n_u8(b0, 4));
+            int8x16_t hi1 = vreinterpretq_s8_u8(vshrq_n_u8(b1, 4));
+            int32x4_t l0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(p0 +  0)), lo1, vld1q_s8(p0 + 16));
+            int32x4_t l1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(p1 +  0)), lo1, vld1q_s8(p1 + 16));
+            int32x4_t h0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(p0 + 32)), hi1, vld1q_s8(p0 + 48));
+            int32x4_t h1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(p1 + 32)), hi1, vld1q_s8(p1 + 48));
+            si0 += vaddvq_s32(l0) * (int32_t)sc[2*j+0] + vaddvq_s32(h0) * (int32_t)sc[2*j+1];
+            si1 += vaddvq_s32(l1) * (int32_t)sc[2*j+0] + vaddvq_s32(h1) * (int32_t)sc[2*j+1];
+            sm0 += (x0[i].bsums[4*j+0] + x0[i].bsums[4*j+1]) * (int32_t)mn[2*j+0] + (x0[i].bsums[4*j+2] + x0[i].bsums[4*j+3]) * (int32_t)mn[2*j+1];
+            sm1 += (x1[i].bsums[4*j+0] + x1[i].bsums[4*j+1]) * (int32_t)mn[2*j+0] + (x1[i].bsums[4*j+2] + x1[i].bsums[4*j+3]) * (int32_t)mn[2*j+1];
+            q4 += 32; p0 += 64; p1 += 64;
+        }
+        s0 += (float)si0 * (wd * x0[i].d) - (float)sm0 * (wdmin * x0[i].d);
+        s1 += (float)si1 * (wd * x1[i].d) - (float)sm1 * (wdmin * x1[i].d);
+    }
+    out[0] = s0; out[1] = s1;
+}
+
+static inline void vec_dot_q5_k_1x2(
+    int k, const q4_block_q5_k_t * restrict w,
+    const q4_block_q8_k_t * restrict x0, const q4_block_q8_k_t * restrict x1, float out[2]) {
+    const int nb = k / QK_K;
+    const uint8x16_t m4b = vdupq_n_u8(0x0F), c16 = vdupq_n_u8(16);
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) __builtin_prefetch(&w[i + 2], 0, 1);
+        const float wd = q4_fp16_to_fp32(w[i].d), wdmin = q4_fp16_to_fp32(w[i].dmin);
+        const uint8_t *ql = w[i].qs;
+        uint8x16_t h0 = vld1q_u8(w[i].qh + 0), h1 = vld1q_u8(w[i].qh + 16);
+        const int8_t *p0 = x0[i].qs, *p1 = x1[i].qs;
+        int32_t si0 = 0, si1 = 0, sm0 = 0, sm1 = 0;
+        uint8_t sc[8], mn[8];
+        unpack_k4_scales(w[i].scales, sc, mn);
+        for (int j = 0; j < 4; j++) {
+            uint8x16_t b0 = vld1q_u8(ql + 0), b1 = vld1q_u8(ql + 16);
+            int8x16_t lo0 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b0, m4b), vandq_u8(vshlq_n_u8(h0, 4), c16)));
+            int8x16_t lo1 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(b1, m4b), vandq_u8(vshlq_n_u8(h1, 4), c16)));
+            int8x16_t hi0 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b0, 4), vandq_u8(vshlq_n_u8(h0, 3), c16)));
+            int8x16_t hi1 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(b1, 4), vandq_u8(vshlq_n_u8(h1, 3), c16)));
+            h0 = vshrq_n_u8(h0, 2); h1 = vshrq_n_u8(h1, 2);
+            int32x4_t l0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(p0 +  0)), lo1, vld1q_s8(p0 + 16));
+            int32x4_t l1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(p1 +  0)), lo1, vld1q_s8(p1 + 16));
+            int32x4_t r0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(p0 + 32)), hi1, vld1q_s8(p0 + 48));
+            int32x4_t r1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), hi0, vld1q_s8(p1 + 32)), hi1, vld1q_s8(p1 + 48));
+            si0 += vaddvq_s32(l0) * (int32_t)sc[2*j+0] + vaddvq_s32(r0) * (int32_t)sc[2*j+1];
+            si1 += vaddvq_s32(l1) * (int32_t)sc[2*j+0] + vaddvq_s32(r1) * (int32_t)sc[2*j+1];
+            sm0 += (x0[i].bsums[4*j+0] + x0[i].bsums[4*j+1]) * (int32_t)mn[2*j+0] + (x0[i].bsums[4*j+2] + x0[i].bsums[4*j+3]) * (int32_t)mn[2*j+1];
+            sm1 += (x1[i].bsums[4*j+0] + x1[i].bsums[4*j+1]) * (int32_t)mn[2*j+0] + (x1[i].bsums[4*j+2] + x1[i].bsums[4*j+3]) * (int32_t)mn[2*j+1];
+            ql += 32; p0 += 64; p1 += 64;
+        }
+        s0 += (float)si0 * (wd * x0[i].d) - (float)sm0 * (wdmin * x0[i].d);
+        s1 += (float)si1 * (wd * x1[i].d) - (float)sm1 * (wdmin * x1[i].d);
+    }
+    out[0] = s0; out[1] = s1;
+}
+
+static inline void vec_dot_q6_k_1x2(
+    int k, const q4_block_q6_k_t * restrict w,
+    const q4_block_q8_k_t * restrict x0, const q4_block_q8_k_t * restrict x1, float out[2]) {
+    const int nb = k / QK_K;
+    const uint8x16_t m4b = vdupq_n_u8(0x0F), m2b = vdupq_n_u8(0x03);
+    const int8x16_t sub32 = vdupq_n_s8(32);
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) __builtin_prefetch(&w[i + 2], 0, 1);
+        const float wd = q4_fp16_to_fp32(w[i].d);
+        const uint8_t *ql = w[i].ql, *qh = w[i].qh;
+        const int8_t *sc = w[i].scales;
+        const int8_t *p0 = x0[i].qs, *p1 = x1[i].qs;
+        /* Lanes [0, 2] accumulate token 0; lanes [1, 3] accumulate token 1! */
+        int32x4_t acc = vdupq_n_s32(0);
+        for (int n = 0; n < 2; n++) {
+            for (int is = 0; is < 2; is++) {
+                int off = is * 16;
+                uint8x16_t ql0 = vld1q_u8(ql + off), ql1 = vld1q_u8(ql + 32 + off), qhv = vld1q_u8(qh + off);
+                int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m4b), vshlq_n_u8(vandq_u8(qhv, m2b), 4))), sub32);
+                int8x16_t q2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m4b), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 2), m2b), 4))), sub32);
+                int8x16_t q3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 4), m2b), 4))), sub32);
+                int8x16_t q4 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vshlq_n_u8(vshrq_n_u8(qhv, 6), 4))), sub32);
+
+                int32x4_t d10 = vdotq_s32(vdupq_n_s32(0), q1, vld1q_s8(p0 +  0 + off));
+                int32x4_t d11 = vdotq_s32(vdupq_n_s32(0), q1, vld1q_s8(p1 +  0 + off));
+                int32x4_t d20 = vdotq_s32(vdupq_n_s32(0), q2, vld1q_s8(p0 + 32 + off));
+                int32x4_t d21 = vdotq_s32(vdupq_n_s32(0), q2, vld1q_s8(p1 + 32 + off));
+                int32_t sc12[4] = { (int32_t)sc[is + 0], (int32_t)sc[is + 0], (int32_t)sc[is + 2], (int32_t)sc[is + 2] };
+                acc = vmlaq_s32(acc, neon_hsum4_s32(d10, d11, d20, d21), vld1q_s32(sc12));
+
+                int32x4_t d30 = vdotq_s32(vdupq_n_s32(0), q3, vld1q_s8(p0 + 64 + off));
+                int32x4_t d31 = vdotq_s32(vdupq_n_s32(0), q3, vld1q_s8(p1 + 64 + off));
+                int32x4_t d40 = vdotq_s32(vdupq_n_s32(0), q4, vld1q_s8(p0 + 96 + off));
+                int32x4_t d41 = vdotq_s32(vdupq_n_s32(0), q4, vld1q_s8(p1 + 96 + off));
+                int32_t sc34[4] = { (int32_t)sc[is + 4], (int32_t)sc[is + 4], (int32_t)sc[is + 6], (int32_t)sc[is + 6] };
+                acc = vmlaq_s32(acc, neon_hsum4_s32(d30, d31, d40, d41), vld1q_s32(sc34));
+            }
+            ql += 64; qh += 32; sc += 8; p0 += 128; p1 += 128;
+        }
+        int32_t tmp[4];
+        vst1q_s32(tmp, acc);
+        s0 += (float)(tmp[0] + tmp[2]) * (wd * x0[i].d);
+        s1 += (float)(tmp[1] + tmp[3]) * (wd * x1[i].d);
+    }
+    out[0] = s0; out[1] = s1;
+}
+
+static inline void vec_dot_iq2_xxs_1x2(
+    int k, const q4_block_iq2_xxs_t * restrict w,
+    const q4_block_q8_k_t * restrict x0, const q4_block_q8_k_t * restrict x1, float out[2]) {
+    const int nb = k / QK_K;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const float wd = q4_fp16_to_fp32(w[i].d) * 0.125f;
+        const int8_t *q0 = x0[i].qs, *q1 = x1[i].qs;
+        int32_t is0 = 0, is1 = 0;
+        for (int ib32 = 0; ib32 < 8; ib32++) {
+            uint32_t aux32[2];
+            memcpy(aux32, w[i].qs + 4 * ib32, 8);
+            const uint8_t *g = (const uint8_t *)aux32;
+            const int32_t sc = 1 + 2 * (int32_t)(aux32[1] >> 28);
+            int8x16_t w0 = neon_apply_signs16_7(q4_iq2xxs_grid[g[0]], q4_iq2xxs_grid[g[1]], (aux32[1] >>  0) & 127, (aux32[1] >>  7) & 127);
+            int8x16_t w1 = neon_apply_signs16_7(q4_iq2xxs_grid[g[2]], q4_iq2xxs_grid[g[3]], (aux32[1] >> 14) & 127, (aux32[1] >> 21) & 127);
+            is0 += vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(q0)), w1, vld1q_s8(q0 + 16))) * sc;
+            is1 += vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(q1)), w1, vld1q_s8(q1 + 16))) * sc;
+            q0 += 32; q1 += 32;
+        }
+        s0 += (float)is0 * (wd * x0[i].d);
+        s1 += (float)is1 * (wd * x1[i].d);
+    }
+    out[0] = s0; out[1] = s1;
+}
+
+static inline void vec_dot_iq2_xs_1x2(
+    int k, const q4_block_iq2_xs_t * restrict w,
+    const q4_block_q8_k_t * restrict x0, const q4_block_q8_k_t * restrict x1, float out[2]) {
+    const int nb = k / QK_K;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const float wd = q4_fp16_to_fp32(w[i].d) * 0.125f;
+        const int8_t *q0 = x0[i].qs, *q1 = x1[i].qs;
+        int32_t is0 = 0, is1 = 0;
+        for (int ib32 = 0; ib32 < 8; ib32++) {
+            const uint16_t *qs = w[i].qs + 4 * ib32;
+            const int32_t sc0 = 1 + 2 * (int32_t)(w[i].scales[ib32] & 0xF);
+            const int32_t sc1 = 1 + 2 * (int32_t)(w[i].scales[ib32] >>  4);
+            int8x16_t w0 = neon_apply_signs16_7(q4_iq2xs_grid[qs[0]&511], q4_iq2xs_grid[qs[1]&511], qs[0]>>9, qs[1]>>9);
+            int8x16_t w1 = neon_apply_signs16_7(q4_iq2xs_grid[qs[2]&511], q4_iq2xs_grid[qs[3]&511], qs[2]>>9, qs[3]>>9);
+            is0 += vaddvq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(q0))) * sc0
+                 + vaddvq_s32(vdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(q0 + 16))) * sc1;
+            is1 += vaddvq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(q1))) * sc0
+                 + vaddvq_s32(vdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(q1 + 16))) * sc1;
+            q0 += 32; q1 += 32;
+        }
+        s0 += (float)is0 * (wd * x0[i].d);
+        s1 += (float)is1 * (wd * x1[i].d);
+    }
+    out[0] = s0; out[1] = s1;
+}
+
+static inline void vec_dot_f32_1x2(
+    int k, const float * restrict w, const float * restrict x0, const float * restrict x1, float out[2]) {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 3 < k; i += 4) {
+        float32x4_t wf = vld1q_f32(w + i);
+        a0 = vfmaq_f32(a0, wf, vld1q_f32(x0 + i));
+        a1 = vfmaq_f32(a1, wf, vld1q_f32(x1 + i));
+    }
+    float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1);
+    for (; i < k; i++) { float wf = w[i]; s0 += wf * x0[i]; s1 += wf * x1[i]; }
+    out[0] = s0; out[1] = s1;
+}
+
+static inline void vec_dot_1xN_dispatch(
     q4_dtype_t dtype, int K, const void *wp,
     const float *X_f32, const q4_block_q8_0_t *X_q8_0, const q4_block_q8_k_t *X_q8_k,
-    int b0, float out[4]) {
+    int b0, int count, float out[4]) {
     const size_t nb80 = (size_t)(K / QK8_0);
     const size_t nb8k = (size_t)(K / QK_K);
+    if (count == 2) {
+        switch (dtype) {
+            case Q4_DTYPE_Q4_K:
+                vec_dot_q4_k_1x2(K, (const q4_block_q4_k_t *)wp, X_q8_k + (size_t)b0*nb8k, X_q8_k + (size_t)(b0+1)*nb8k, out);
+                return;
+            case Q4_DTYPE_Q5_K:
+                vec_dot_q5_k_1x2(K, (const q4_block_q5_k_t *)wp, X_q8_k + (size_t)b0*nb8k, X_q8_k + (size_t)(b0+1)*nb8k, out);
+                return;
+            case Q4_DTYPE_Q6_K:
+                vec_dot_q6_k_1x2(K, (const q4_block_q6_k_t *)wp, X_q8_k + (size_t)b0*nb8k, X_q8_k + (size_t)(b0+1)*nb8k, out);
+                return;
+            case Q4_DTYPE_IQ2_XXS:
+                vec_dot_iq2_xxs_1x2(K, (const q4_block_iq2_xxs_t *)wp, X_q8_k + (size_t)b0*nb8k, X_q8_k + (size_t)(b0+1)*nb8k, out);
+                return;
+            case Q4_DTYPE_IQ2_XS:
+                vec_dot_iq2_xs_1x2(K, (const q4_block_iq2_xs_t *)wp, X_q8_k + (size_t)b0*nb8k, X_q8_k + (size_t)(b0+1)*nb8k, out);
+                return;
+            case Q4_DTYPE_F32:
+                vec_dot_f32_1x2(K, (const float *)wp, X_f32 + (size_t)b0*K, X_f32 + (size_t)(b0+1)*K, out);
+                return;
+            default: break;
+        }
+    }
+    /* Unpack-once 1x4 (for count==4, count==3 with lane3=lane2, or rare dtypes with count==2) */
+    const int i0 = b0;
+    const int i1 = (count > 1) ? (b0 + 1) : b0;
+    const int i2 = (count > 2) ? (b0 + 2) : i1;
+    const int i3 = (count > 3) ? (b0 + 3) : i2;
     switch (dtype) {
         case Q4_DTYPE_IQ2_XXS:
             vec_dot_iq2_xxs_1x4(K, (const q4_block_iq2_xxs_t *)wp,
-                                X_q8_k + (size_t)(b0+0)*nb8k, X_q8_k + (size_t)(b0+1)*nb8k,
-                                X_q8_k + (size_t)(b0+2)*nb8k, X_q8_k + (size_t)(b0+3)*nb8k, out);
+                                X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
+                                X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
             return;
         case Q4_DTYPE_IQ2_XS:
             vec_dot_iq2_xs_1x4(K, (const q4_block_iq2_xs_t *)wp,
-                               X_q8_k + (size_t)(b0+0)*nb8k, X_q8_k + (size_t)(b0+1)*nb8k,
-                               X_q8_k + (size_t)(b0+2)*nb8k, X_q8_k + (size_t)(b0+3)*nb8k, out);
+                               X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
+                               X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
             return;
         case Q4_DTYPE_IQ2_S:
             vec_dot_iq2_s_1x4(K, (const q4_block_iq2_s_t *)wp,
-                              X_q8_k + (size_t)(b0+0)*nb8k, X_q8_k + (size_t)(b0+1)*nb8k,
-                              X_q8_k + (size_t)(b0+2)*nb8k, X_q8_k + (size_t)(b0+3)*nb8k, out);
+                              X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
+                              X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
             return;
         case Q4_DTYPE_IQ3_XXS:
             vec_dot_iq3_xxs_1x4(K, (const q4_block_iq3_xxs_t *)wp,
-                                X_q8_k + (size_t)(b0+0)*nb8k, X_q8_k + (size_t)(b0+1)*nb8k,
-                                X_q8_k + (size_t)(b0+2)*nb8k, X_q8_k + (size_t)(b0+3)*nb8k, out);
+                                X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
+                                X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
             return;
         case Q4_DTYPE_Q4_K:
             vec_dot_q4_k_1x4(K, (const q4_block_q4_k_t *)wp,
-                             X_q8_k + (size_t)(b0+0)*nb8k, X_q8_k + (size_t)(b0+1)*nb8k,
-                             X_q8_k + (size_t)(b0+2)*nb8k, X_q8_k + (size_t)(b0+3)*nb8k, out);
+                             X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
+                             X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
             return;
         case Q4_DTYPE_Q5_K:
             vec_dot_q5_k_1x4(K, (const q4_block_q5_k_t *)wp,
-                             X_q8_k + (size_t)(b0+0)*nb8k, X_q8_k + (size_t)(b0+1)*nb8k,
-                             X_q8_k + (size_t)(b0+2)*nb8k, X_q8_k + (size_t)(b0+3)*nb8k, out);
+                             X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
+                             X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
             return;
         case Q4_DTYPE_Q6_K:
             vec_dot_q6_k_1x4(K, (const q4_block_q6_k_t *)wp,
-                             X_q8_k + (size_t)(b0+0)*nb8k, X_q8_k + (size_t)(b0+1)*nb8k,
-                             X_q8_k + (size_t)(b0+2)*nb8k, X_q8_k + (size_t)(b0+3)*nb8k, out);
+                             X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
+                             X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
             return;
         case Q4_DTYPE_Q8_0:
             vec_dot_q8_0_1x4(K, (const q4_block_q8_0_t *)wp,
-                             X_q8_0 + (size_t)(b0+0)*nb80, X_q8_0 + (size_t)(b0+1)*nb80,
-                             X_q8_0 + (size_t)(b0+2)*nb80, X_q8_0 + (size_t)(b0+3)*nb80, out);
+                             X_q8_0 + (size_t)i0*nb80, X_q8_0 + (size_t)i1*nb80,
+                             X_q8_0 + (size_t)i2*nb80, X_q8_0 + (size_t)i3*nb80, out);
             return;
         case Q4_DTYPE_IQ4_NL:
             vec_dot_iq4_nl_1x4(K, (const q4_block_iq4_nl_t *)wp,
-                               X_q8_0 + (size_t)(b0+0)*nb80, X_q8_0 + (size_t)(b0+1)*nb80,
-                               X_q8_0 + (size_t)(b0+2)*nb80, X_q8_0 + (size_t)(b0+3)*nb80, out);
+                               X_q8_0 + (size_t)i0*nb80, X_q8_0 + (size_t)i1*nb80,
+                               X_q8_0 + (size_t)i2*nb80, X_q8_0 + (size_t)i3*nb80, out);
             return;
         case Q4_DTYPE_BF16:
             vec_dot_bf16_1x4(K, (const uint16_t *)wp,
-                             X_f32 + (size_t)(b0+0)*K, X_f32 + (size_t)(b0+1)*K,
-                             X_f32 + (size_t)(b0+2)*K, X_f32 + (size_t)(b0+3)*K, out);
+                             X_f32 + (size_t)i0*K, X_f32 + (size_t)i1*K,
+                             X_f32 + (size_t)i2*K, X_f32 + (size_t)i3*K, out);
             return;
         case Q4_DTYPE_F16:
             vec_dot_f16_1x4(K, (const uint16_t *)wp,
-                            X_f32 + (size_t)(b0+0)*K, X_f32 + (size_t)(b0+1)*K,
-                            X_f32 + (size_t)(b0+2)*K, X_f32 + (size_t)(b0+3)*K, out);
+                            X_f32 + (size_t)i0*K, X_f32 + (size_t)i1*K,
+                            X_f32 + (size_t)i2*K, X_f32 + (size_t)i3*K, out);
             return;
         case Q4_DTYPE_F32:
             vec_dot_f32_1x4(K, (const float *)wp,
-                            X_f32 + (size_t)(b0+0)*K, X_f32 + (size_t)(b0+1)*K,
-                            X_f32 + (size_t)(b0+2)*K, X_f32 + (size_t)(b0+3)*K, out);
+                            X_f32 + (size_t)i0*K, X_f32 + (size_t)i1*K,
+                            X_f32 + (size_t)i2*K, X_f32 + (size_t)i3*K, out);
             return;
         default:
             out[0] = out[1] = out[2] = out[3] = 0.0f;
@@ -2224,7 +2596,8 @@ static inline void mm_run_range(const q4_mm_ctx_t *c, int r0, int r1) {
     }
 #endif
 
-    /* General unpack-once 1x4 NEON DotProd path (keeps each 4-row weight tile hot in L1D!) */
+    /* General unpack-once 1x2 / 1x3 / 1x4 NEON DotProd path (keeps each weight row unpacked ONCE!) */
+    const int b_rem = B - b4_end;
     for (; r + 3 < r1; r += 4) {
         const uint8_t *wp0 = c->W + (size_t)(r + 0) * rb;
         const uint8_t *wp1 = wp0 + rb;
@@ -2233,21 +2606,31 @@ static inline void mm_run_range(const q4_mm_ctx_t *c, int r0, int r1) {
 
         for (int b = 0; b < b4_end; b += 4) {
             float o0[4], o1[4], o2[4], o3[4];
-            vec_dot_1x4_dispatch(c->dtype, K, wp0, c->X_f32, c->X_q8_0, c->X_q8_k, b, o0);
-            vec_dot_1x4_dispatch(c->dtype, K, wp1, c->X_f32, c->X_q8_0, c->X_q8_k, b, o1);
-            vec_dot_1x4_dispatch(c->dtype, K, wp2, c->X_f32, c->X_q8_0, c->X_q8_k, b, o2);
-            vec_dot_1x4_dispatch(c->dtype, K, wp3, c->X_f32, c->X_q8_0, c->X_q8_k, b, o3);
+            vec_dot_1xN_dispatch(c->dtype, K, wp0, c->X_f32, c->X_q8_0, c->X_q8_k, b, 4, o0);
+            vec_dot_1xN_dispatch(c->dtype, K, wp1, c->X_f32, c->X_q8_0, c->X_q8_k, b, 4, o1);
+            vec_dot_1xN_dispatch(c->dtype, K, wp2, c->X_f32, c->X_q8_0, c->X_q8_k, b, 4, o2);
+            vec_dot_1xN_dispatch(c->dtype, K, wp3, c->X_f32, c->X_q8_0, c->X_q8_k, b, 4, o3);
             for (int j = 0; j < 4; j++) {
                 float *yb = c->Y + (size_t)(b + j) * ys + r;
                 yb[0] = o0[j]; yb[1] = o1[j]; yb[2] = o2[j]; yb[3] = o3[j];
             }
         }
-        /* Tail (< 4 remaining tokens) uses fast 4-row kernel */
-        for (int b = b4_end; b < B; b++) {
-            const float           *xf = c->X_f32  ? (c->X_f32  + (size_t)b * K)    : NULL;
-            const q4_block_q8_0_t *x0 = c->X_q8_0 ? (c->X_q8_0 + (size_t)b * nb80) : NULL;
-            const q4_block_q8_k_t *xk = c->X_q8_k ? (c->X_q8_k + (size_t)b * nb8k) : NULL;
-            vec_dot_4row_dispatch(c->dtype, K, wp0, wp1, wp2, wp3, xf, x0, xk, c->Y + (size_t)b * ys + r);
+        if (b_rem >= 2) {
+            /* Unpack-once for B=2 or B=3 tail (critical for MTP speculative verification!) */
+            float o0[4], o1[4], o2[4], o3[4];
+            vec_dot_1xN_dispatch(c->dtype, K, wp0, c->X_f32, c->X_q8_0, c->X_q8_k, b4_end, b_rem, o0);
+            vec_dot_1xN_dispatch(c->dtype, K, wp1, c->X_f32, c->X_q8_0, c->X_q8_k, b4_end, b_rem, o1);
+            vec_dot_1xN_dispatch(c->dtype, K, wp2, c->X_f32, c->X_q8_0, c->X_q8_k, b4_end, b_rem, o2);
+            vec_dot_1xN_dispatch(c->dtype, K, wp3, c->X_f32, c->X_q8_0, c->X_q8_k, b4_end, b_rem, o3);
+            for (int j = 0; j < b_rem; j++) {
+                float *yb = c->Y + (size_t)(b4_end + j) * ys + r;
+                yb[0] = o0[j]; yb[1] = o1[j]; yb[2] = o2[j]; yb[3] = o3[j];
+            }
+        } else if (b_rem == 1) {
+            const float           *xf = c->X_f32  ? (c->X_f32  + (size_t)b4_end * K)    : NULL;
+            const q4_block_q8_0_t *x0 = c->X_q8_0 ? (c->X_q8_0 + (size_t)b4_end * nb80) : NULL;
+            const q4_block_q8_k_t *xk = c->X_q8_k ? (c->X_q8_k + (size_t)b4_end * nb8k) : NULL;
+            vec_dot_4row_dispatch(c->dtype, K, wp0, wp1, wp2, wp3, xf, x0, xk, c->Y + (size_t)b4_end * ys + r);
         }
     }
 
@@ -2256,16 +2639,20 @@ static inline void mm_run_range(const q4_mm_ctx_t *c, int r0, int r1) {
         const uint8_t *wp = c->W + (size_t)r * rb;
         for (int b = 0; b < b4_end; b += 4) {
             float o[4];
-            vec_dot_1x4_dispatch(c->dtype, K, wp, c->X_f32, c->X_q8_0, c->X_q8_k, b, o);
+            vec_dot_1xN_dispatch(c->dtype, K, wp, c->X_f32, c->X_q8_0, c->X_q8_k, b, 4, o);
             for (int j = 0; j < 4; j++) c->Y[(size_t)(b + j) * ys + r] = o[j];
         }
-        for (int b = b4_end; b < B; b++) {
+        if (b_rem >= 2) {
+            float o[4];
+            vec_dot_1xN_dispatch(c->dtype, K, wp, c->X_f32, c->X_q8_0, c->X_q8_k, b4_end, b_rem, o);
+            for (int j = 0; j < b_rem; j++) c->Y[(size_t)(b4_end + j) * ys + r] = o[j];
+        } else if (b_rem == 1) {
             float tmp[4];
-            const float           *xf = c->X_f32  ? (c->X_f32  + (size_t)b * K)    : NULL;
-            const q4_block_q8_0_t *x0 = c->X_q8_0 ? (c->X_q8_0 + (size_t)b * nb80) : NULL;
-            const q4_block_q8_k_t *xk = c->X_q8_k ? (c->X_q8_k + (size_t)b * nb8k) : NULL;
+            const float           *xf = c->X_f32  ? (c->X_f32  + (size_t)b4_end * K)    : NULL;
+            const q4_block_q8_0_t *x0 = c->X_q8_0 ? (c->X_q8_0 + (size_t)b4_end * nb80) : NULL;
+            const q4_block_q8_k_t *xk = c->X_q8_k ? (c->X_q8_k + (size_t)b4_end * nb8k) : NULL;
             vec_dot_4row_dispatch(c->dtype, K, wp, wp, wp, wp, xf, x0, xk, tmp);
-            c->Y[(size_t)b * ys + r] = tmp[0];
+            c->Y[(size_t)b4_end * ys + r] = tmp[0];
         }
     }
 }
@@ -2352,4 +2739,117 @@ void q4_matmul(
         for (int b = 0; b < B; b++) q4_quantize_q8_0(X + (size_t)b * K, q80 + (size_t)b * nb, K);
     }
     q4_matmul_prequant(pool, dtype, W, X, q80, q8k, Y, B, N, K, y_stride);
+}
+
+/* Fused parallel batched HC up-projection + NEON sigmoid + stream mix (0 hc_gate buffer traffic!) */
+typedef struct {
+    q4_dtype_t             dtype;
+    const uint8_t         *W_up;
+    const float           *X_f32;
+    const q4_block_q8_0_t *X_q8_0;
+    const q4_block_q8_k_t *X_q8_k;
+    const float           *Xn;
+    float                 *Out;
+    int                    B;
+    int                    hc;
+    int                    H;
+    int                    lr;
+    size_t                 row_bytes;
+    _Alignas(128) atomic_int next_d;
+} q4_hc_up_batch_ctx_t;
+
+static void hc_up_mix_batch_range(const q4_hc_up_batch_ctx_t *c, int d0, int d1) {
+    const int B  = c->B;
+    const int hc = c->hc;
+    const int H  = c->H;
+    const int lr = c->lr;
+    const int hc_dim = hc * H;
+    const size_t rb = c->row_bytes;
+    const size_t stream_w_bytes = (size_t)H * rb;
+    const float inv_hc = 1.0f / (float)hc;
+    const float32x4_t vinv = vdupq_n_f32(inv_hc);
+
+    for (int d = d0; d + 3 < d1; d += 4) {
+        for (int b0 = 0; b0 < B; b0 += 4) {
+            int cnt = B - b0;
+            if (cnt > 4) cnt = 4;
+            float32x4_t acc[4] = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f) };
+            const uint8_t *wp = c->W_up + (size_t)d * rb;
+            for (int s = 0; s < hc; s++, wp += stream_w_bytes) {
+                float o0[4], o1[4], o2[4], o3[4];
+                if (cnt >= 2) {
+                    vec_dot_1xN_dispatch(c->dtype, lr, wp,          c->X_f32, c->X_q8_0, c->X_q8_k, b0, cnt, o0);
+                    vec_dot_1xN_dispatch(c->dtype, lr, wp + rb,     c->X_f32, c->X_q8_0, c->X_q8_k, b0, cnt, o1);
+                    vec_dot_1xN_dispatch(c->dtype, lr, wp + 2 * rb, c->X_f32, c->X_q8_0, c->X_q8_k, b0, cnt, o2);
+                    vec_dot_1xN_dispatch(c->dtype, lr, wp + 3 * rb, c->X_f32, c->X_q8_0, c->X_q8_k, b0, cnt, o3);
+                } else {
+                    const float           *xf = c->X_f32  ? (c->X_f32  + (size_t)b0 * lr)            : NULL;
+                    const q4_block_q8_0_t *x0 = c->X_q8_0 ? (c->X_q8_0 + (size_t)b0 * (lr / QK8_0))  : NULL;
+                    const q4_block_q8_k_t *xk = c->X_q8_k ? (c->X_q8_k + (size_t)b0 * (lr / QK_K))   : NULL;
+                    float g4[4];
+                    vec_dot_4row_dispatch(c->dtype, lr, wp, wp + rb, wp + 2 * rb, wp + 3 * rb, xf, x0, xk, g4);
+                    o0[0] = g4[0]; o1[0] = g4[1]; o2[0] = g4[2]; o3[0] = g4[3];
+                }
+                for (int j = 0; j < cnt; j++) {
+                    float g4[4] = { o0[j], o1[j], o2[j], o3[j] };
+                    const float *xp = c->Xn + (size_t)(b0 + j) * hc_dim + (size_t)s * H + d;
+                    acc[j] = vfmaq_f32(acc[j], vld1q_f32(xp), q4_neon_sigmoid(vld1q_f32(g4)));
+                }
+            }
+            for (int j = 0; j < cnt; j++) {
+                vst1q_f32(c->Out + (size_t)(b0 + j) * H + d, vmulq_f32(acc[j], vinv));
+            }
+        }
+    }
+}
+
+static void hc_up_mix_batch_worker(int tid, int n_threads, void *arg) {
+    q4_hc_up_batch_ctx_t *c = (q4_hc_up_batch_ctx_t *)arg;
+    const int H = c->H;
+    if (n_threads <= 4) {
+        int d0 = ((H / 4) * tid / n_threads) * 4;
+        int d1 = (tid + 1 == n_threads) ? H : (((H / 4) * (tid + 1) / n_threads) * 4);
+        hc_up_mix_batch_range(c, d0, d1);
+        return;
+    }
+    const int chunk = 32;
+    for (;;) {
+        int d0 = atomic_fetch_add_explicit(&c->next_d, chunk, memory_order_relaxed);
+        if (d0 >= H) break;
+        int d1 = d0 + chunk;
+        if (d1 > H) d1 = H;
+        hc_up_mix_batch_range(c, d0, d1);
+    }
+}
+
+void q4_hc_up_sigmoid_mix_batch(
+    q4_pool_t *pool,
+    q4_dtype_t dtype,
+    const void * restrict W_up,
+    const float * restrict X_f32,
+    const q4_block_q8_0_t * restrict X_q8_0,
+    const q4_block_q8_k_t * restrict X_q8_k,
+    const float * restrict Xn,
+    float * restrict Out_mixed,
+    int B, int hc, int H, int lr) {
+    q4_hc_up_batch_ctx_t ctx = {
+        .dtype     = dtype,
+        .W_up      = (const uint8_t *)W_up,
+        .X_f32     = X_f32,
+        .X_q8_0    = X_q8_0,
+        .X_q8_k    = X_q8_k,
+        .Xn        = Xn,
+        .Out       = Out_mixed,
+        .B         = B,
+        .hc        = hc,
+        .H         = H,
+        .lr        = lr,
+        .row_bytes = q4_row_bytes(dtype, (uint64_t)lr),
+    };
+    atomic_init(&ctx.next_d, 0);
+    if (!pool || H < 64) {
+        hc_up_mix_batch_worker(0, 1, &ctx);
+    } else {
+        q4_pool_run(pool, hc_up_mix_batch_worker, &ctx);
+    }
 }

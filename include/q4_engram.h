@@ -43,6 +43,16 @@ void q4_engram_prefetch_async(
 /* Wait for async prefetch and copy dequantized embedding into out_emb[hidden_size] */
 int q4_engram_prefetch_wait(q4_engram_t *eng, float *out_emb);
 
+/* Async batch prefetch for speculative verification (1 <= B <= 4) on the persistent background thread
+ * (zero pthread_create / zero malloc; overlaps SSD I/O with Layer 0 compute!) */
+void q4_engram_prefetch_batch_async(
+    q4_engram_t *eng,
+    const int32_t *tokens,
+    int n_tokens,
+    int32_t prev1_before_batch,
+    int32_t prev2_before_batch);
+int q4_engram_prefetch_batch_wait(q4_engram_t *eng, float *out_embs);
+
 /* Batch prefill fetch: deduplicates & offset-sorts rows across n_tokens and reads in parallel */
 int q4_engram_fetch_batch(
     q4_engram_t *eng,

@@ -216,6 +216,31 @@ void q4_matvec_acc(
     float * restrict acc,
     int N, int K);
 
+/* Fused parallel Hyper-Connection up-projection + NEON sigmoid + stream mix:
+ *   out_mixed[d] = (1 / hc) * sum_{c=0..hc-1} xn[c*H + d] * sigmoid(dot(W_up[c*H + d], x))
+ * Runs in ONE thread-pool barrier and eliminates the intermediate hc_gate buffer completely! */
+void q4_hc_up_sigmoid_mix(
+    struct q4_pool *pool,
+    q4_dtype_t dtype,
+    const void * restrict W_up,
+    const float * restrict x_f32,
+    const q4_block_q8_0_t * restrict x_q8_0,
+    const q4_block_q8_k_t * restrict x_q8_k,
+    const float * restrict xn,
+    float * restrict out_mixed,
+    int hc, int H, int lr);
+
+void q4_hc_up_sigmoid_mix_batch(
+    struct q4_pool *pool,
+    q4_dtype_t dtype,
+    const void * restrict W_up,
+    const float * restrict X_f32,
+    const q4_block_q8_0_t * restrict X_q8_0,
+    const q4_block_q8_k_t * restrict X_q8_k,
+    const float * restrict Xn,
+    float * restrict Out_mixed,
+    int B, int hc, int H, int lr);
+
 /* Batched matrix-matrix Y[b * y_stride + r] = dot(W[r], X[b]) for b = 0..B-1.
  * Unpacks each quantized weight block ONCE per 4 tokens (NEON DotProd 1x4)
  * or uses hardware ARMv8.6 I8MM vmmlaq_s32 2x4 tiles for Q8_0 on M2+. */

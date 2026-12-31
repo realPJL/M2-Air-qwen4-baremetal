@@ -403,6 +403,41 @@ static int test_synthetic_end_to_end(void) {
     CHECK(max_pin_diff < 1e-4f, "pin_non_experts/experts logit mismatch %.6f", max_pin_diff);
     q4_model_free(mp);
 
+    /* Verify Dynamic Cross-Layer Hot-Expert Cache (partial budget forcing CLOCK-LFU eviction + F_NOCACHE pread!) */
+    q4_load_opts_t dyn_opts = q4_load_opts_default();
+    dyn_opts.pin_non_experts = 1;
+    dyn_opts.pin_experts_gb  = 0.0005; /* ~512 KB -> ~2 slots/layer out of 8 experts in synth model! */
+    dyn_opts.prefill_threads = 8;
+    q4_model_t *mdyn = q4_model_load_ex(q4bin, engram, 64, 4, &dyn_opts);
+    CHECK(mdyn != NULL && mdyn->exp_cache_slots > 0 && mdyn->exp_cache_slots < (int)mdyn->hp.n_experts,
+          "dynamic hot-expert cache did not activate (slots=%d)", mdyn ? mdyn->exp_cache_slots : -1);
+    float *dyn_pf = q4_prefill(mdyn, prompt, 20);
+    CHECK(dyn_pf != NULL, "dynamic cache prefill failed");
+    float max_dyn_pf = 0.0f;
+    for (uint32_t i = 0; i < vsz; i++) {
+        float d = fabsf(dyn_pf[i] - ref_batch[i]);
+        if (d > max_dyn_pf) max_dyn_pf = d;
+    }
+    int32_t dyn_tok = q4_sample(dyn_pf, (int)vsz, NULL, 0, &greedy);
+    float *dyn_dec = q4_forward_token(mdyn, dyn_tok, 1);
+    CHECK(dyn_dec != NULL, "dynamic cache decode failed");
+    float max_dyn_dec = 0.0f;
+    for (uint32_t i = 0; i < vsz; i++) {
+        float d = fabsf(dyn_dec[i] - ref_dec_batch[i]);
+        if (d > max_dyn_dec) max_dyn_dec = d;
+    }
+    /* Run 4 more decode steps to exercise CLOCK-LFU eviction & hits thoroughly */
+    for (int s = 0; s < 4; s++) {
+        dyn_tok = q4_sample(dyn_dec, (int)vsz, NULL, 0, &greedy);
+        dyn_dec = q4_forward_token(mdyn, dyn_tok, 1);
+        CHECK(dyn_dec != NULL, "dynamic cache extra decode step %d failed", s);
+    }
+    printf("  Dynamic Hot-Expert Cache (%d slots/L, hits=%llu/%llu): pf_diff=%.7f  dec_diff=%.7f  %s\n",
+           mdyn->exp_cache_slots, (unsigned long long)mdyn->exp_cache_hits, (unsigned long long)mdyn->exp_cache_total,
+           max_dyn_pf, max_dyn_dec, (max_dyn_pf < 1e-4f && max_dyn_dec < 1e-4f) ? "OK" : "FAIL");
+    CHECK(max_dyn_pf < 1e-4f && max_dyn_dec < 1e-4f, "dynamic cache parity mismatch pf=%.6f dec=%.6f", max_dyn_pf, max_dyn_dec);
+    q4_model_free(mdyn);
+
     /* Verify Hybrid P+E Dynamic Work-Stealing (6 and 8 threads) matches 4-thread static reference! */
     const int hybrid_ts[2] = { 6, 8 };
     for (int hi = 0; hi < 2; hi++) {
@@ -462,6 +497,103 @@ static int test_synthetic_end_to_end(void) {
         CHECK(max_p_pf < 1e-4f && max_p_dec < 1e-4f && hp_tok == next_tok_b,
               "phase-aware 4d/%dp mismatch pf=%.6f dec=%.6f", phase_pf_ts[pi], max_p_pf, max_p_dec);
         q4_model_free(mhyb);
+    }
+
+    /* Verify Native blk.40 MTP Loader + Speculative Verification + Rollback Bit-Exact Parity! */
+    const char *mtp_path = "/tmp/q4_test_synth/synth.mtp";
+    {
+        /* Generate 12 greedy reference tokens without MTP */
+        q4_model_t *mref = q4_model_load_ex(q4bin, engram, 64, 4, &pin_opts);
+        CHECK(mref != NULL, "MTP ref model load failed");
+        float *rl = q4_prefill(mref, prompt, 20);
+        int32_t ref_seq[12];
+        for (int s = 0; s < 12; s++) {
+            ref_seq[s] = q4_sample(rl, (int)vsz, NULL, 0, &greedy);
+            if (s + 1 < 12) rl = q4_forward_token(mref, ref_seq[s], 1);
+        }
+        q4_model_free(mref);
+
+        /* Run speculative verification + rollback with K=1 and K=2 drafts (including forced mismatches -> rollback!) */
+        for (int K = 1; K <= 2; K++) {
+            q4_load_opts_t mtp_opts = pin_opts;
+            mtp_opts.prefill_threads = 8;
+            q4_model_t *mm = q4_model_load_ex(q4bin, engram, 64, 4, &mtp_opts);
+            CHECK(mm != NULL && q4_mtp_load(mm, mtp_path, K) == 0, "q4_mtp_load(K=%d) failed", K);
+            float *ml = q4_prefill(mm, prompt, 20);
+            CHECK(ml != NULL && mm->mtp->pos == 19, "MTP prefill sync pos=%d expected 19", mm->mtp->pos);
+
+            const size_t hc_dim = (size_t)mm->hp.hc_count * mm->hp.hidden_size;
+            float *sync_h  = (float *)malloc((size_t)Q4_MTP_MAX_BATCH * hc_dim * sizeof(float));
+            float *chain_h = (float *)malloc(hc_dim * sizeof(float));
+            int32_t sync_tok[Q4_MTP_MAX_BATCH];
+
+            int32_t got_seq[12];
+            int ng = 0;
+            got_seq[ng++] = q4_sample(ml, (int)vsz, NULL, 0, &greedy);
+            memcpy(sync_h, mm->mtp->prev_h, hc_dim * sizeof(float));
+            sync_tok[0] = got_seq[0];
+            int n_sync = 1;
+            int32_t cur_tok = got_seq[0];
+
+            while (ng < 12) {
+                int ke = K;
+                if (ke > 12 - ng - 1) ke = 12 - ng - 1;
+                if (ke == 0) {
+                    q4_mtp_forward_batch(mm, sync_h, sync_tok, n_sync, 0);
+                    float *l1 = q4_forward_token(mm, cur_tok, 1);
+                    got_seq[ng++] = q4_sample(l1, (int)vsz, NULL, 0, &greedy);
+                    break;
+                }
+                float *dl = q4_mtp_forward_batch(mm, sync_h, sync_tok, n_sync, 1);
+                int mtp_commit = mm->mtp->pos;
+                int32_t drafts[Q4_MTP_MAX_DRAFTS];
+                drafts[0] = q4_sample(dl, (int)vsz, NULL, 0, &greedy);
+                for (int d = 1; d < ke; d++) {
+                    memcpy(chain_h, mm->mtp->draft_h, hc_dim * sizeof(float));
+                    float *dkl = q4_mtp_step(mm, chain_h, drafts[d - 1], 1);
+                    drafts[d] = q4_sample(dkl, (int)vsz, NULL, 0, &greedy);
+                }
+                int sp = mm->pos;
+                int32_t sp1 = mm->prev_tok1;
+                int32_t vt[Q4_MTP_MAX_BATCH];
+                vt[0] = cur_tok;
+                for (int d = 0; d < ke; d++) vt[1 + d] = drafts[d];
+                float *vl = q4_verify_batch(mm, vt, 1 + ke);
+
+                int n_acc = 0;
+                int32_t bonus = -1;
+                for (int k = 0; k < ke; k++) {
+                    int32_t tt = q4_sample(vl + (size_t)k * vsz, (int)vsz, NULL, 0, &greedy);
+                    if (tt == drafts[k]) n_acc++;
+                    else { bonus = tt; break; }
+                }
+                if (bonus < 0) bonus = q4_sample(vl + (size_t)ke * vsz, (int)vsz, NULL, 0, &greedy);
+                if (n_acc < ke) {
+                    q4_rollback_state(mm, n_acc, sp + n_acc + 1, vt[n_acc], (n_acc >= 1) ? vt[n_acc - 1] : sp1);
+                }
+                mm->mtp->pos = mtp_commit;
+                for (int j = 0; j < n_acc; j++) {
+                    got_seq[ng++] = drafts[j];
+                    memcpy(sync_h + (size_t)j * hc_dim, mm->mtp->verify_res_hc + (size_t)j * hc_dim, hc_dim * sizeof(float));
+                    sync_tok[j] = drafts[j];
+                }
+                got_seq[ng++] = bonus;
+                memcpy(sync_h + (size_t)n_acc * hc_dim, mm->mtp->verify_res_hc + (size_t)n_acc * hc_dim, hc_dim * sizeof(float));
+                sync_tok[n_acc] = bonus;
+                n_sync  = n_acc + 1;
+                cur_tok = bonus;
+            }
+
+            int match = 1;
+            for (int s = 0; s < 12; s++) if (got_seq[s] != ref_seq[s]) match = 0;
+            printf("  Native blk.40 MTP speculative verify+rollback (K=%d, 12 greedy toks): %s\n",
+                   K, match ? "BIT-EXACT OK" : "FAIL");
+            CHECK(match, "MTP K=%d greedy token parity mismatch!", K);
+
+            free(sync_h);
+            free(chain_h);
+            q4_model_free(mm);
+        }
     }
 
     free(ref_dec_batch);
