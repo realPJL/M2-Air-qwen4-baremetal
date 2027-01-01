@@ -352,6 +352,45 @@ void q4_dequantize_row(q4_dtype_t dtype, const void * restrict src, float * rest
             }
             return;
         }
+        case Q4_DTYPE_IQ3_S: {
+            const q4_block_iq3_s_t *b = (const q4_block_iq3_s_t *)src;
+            int nb = k / QK_K;
+            float *y = dst;
+            for (int i = 0; i < nb; i++) {
+                float d = q4_fp16_to_fp32(b[i].d);
+                const uint8_t *qs = b[i].qs;
+                const uint8_t *qh = b[i].qh;
+                const uint8_t *signs = b[i].signs;
+                for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+                    float db1 = d * (1 + 2 * (b[i].scales[ib32 / 2] & 0xf));
+                    float db2 = d * (1 + 2 * (b[i].scales[ib32 / 2] >>  4));
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t *grid1 = (const uint8_t *)(q4_iq3s_grid + (qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256)));
+                        const uint8_t *grid2 = (const uint8_t *)(q4_iq3s_grid + (qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)));
+                        for (int j = 0; j < 4; ++j) {
+                            y[j + 0] = db1 * (float)grid1[j] * ((signs[l] & (1u << (j + 0))) ? -1.0f : 1.0f);
+                            y[j + 4] = db1 * (float)grid2[j] * ((signs[l] & (1u << (j + 4))) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qs += 8;
+                    signs += 4;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t *grid1 = (const uint8_t *)(q4_iq3s_grid + (qs[2 * l + 0] | ((qh[1] << (8 - 2 * l)) & 256)));
+                        const uint8_t *grid2 = (const uint8_t *)(q4_iq3s_grid + (qs[2 * l + 1] | ((qh[1] << (7 - 2 * l)) & 256)));
+                        for (int j = 0; j < 4; ++j) {
+                            y[j + 0] = db2 * (float)grid1[j] * ((signs[l] & (1u << (j + 0))) ? -1.0f : 1.0f);
+                            y[j + 4] = db2 * (float)grid2[j] * ((signs[l] & (1u << (j + 4))) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qh += 2;
+                    qs += 8;
+                    signs += 4;
+                }
+            }
+            return;
+        }
         default:
             return;
     }
@@ -619,6 +658,66 @@ static inline void vec_dot_iq3_xxs_4row(
             IQ3_ROW(r2, a2, sc_arr[2]);
             IQ3_ROW(r3, a3, sc_arr[3]);
             #undef IQ3_ROW
+
+            isum = vmlaq_s32(isum, neon_hsum4_s32(a0, a1, a2, a3), vld1q_s32(sc_arr));
+        }
+        sumf = vfmaq_f32(sumf, vcvtq_f32_s32(isum), dv);
+    }
+    vst1q_f32(out, sumf);
+}
+
+/* IQ3_S: 4 weight rows x 256 elems vs Q8_K. No x4/0.5f compensation: grid magnitudes are already 1..15,
+ * per-32-elem sub-block scale is (1 + 2*nibble). 8 sub-blocks, each 8 qs bytes + 4 sign bytes + 1 qh byte. */
+static inline void vec_dot_iq3_s_4row(
+    int k,
+    const q4_block_iq3_s_t * restrict r0,
+    const q4_block_iq3_s_t * restrict r1,
+    const q4_block_iq3_s_t * restrict r2,
+    const q4_block_iq3_s_t * restrict r3,
+    const q4_block_q8_k_t * restrict x,
+    float out[4]) {
+    const int nb = k / QK_K;
+    float32x4_t sumf = vdupq_n_f32(0.0f);
+
+    for (int i = 0; i < nb; i++) {
+        if (i + 1 < nb) {
+            __builtin_prefetch(&r0[i + 1], 0, 1);
+            __builtin_prefetch(&r1[i + 1], 0, 1);
+            __builtin_prefetch(&r2[i + 1], 0, 1);
+            __builtin_prefetch(&r3[i + 1], 0, 1);
+        }
+        const float32x4_t dv = vmulq_n_f32(neon_load_4_fp16(r0[i].d, r1[i].d, r2[i].d, r3[i].d), x[i].d);
+        const int8_t *xq = x[i].qs;
+        int32x4_t isum = vdupq_n_s32(0);
+
+        for (int ib32 = 0; ib32 < 8; ib32++) {
+            const int8x16_t x0 = vld1q_s8(xq + 0);
+            const int8x16_t x1 = vld1q_s8(xq + 16);
+            xq += 32;
+            const int sh = 4 * (ib32 & 1);
+            const int scl = ib32 >> 1;
+
+            #define IQ3S_ROW(R, acc_out, sc_out) do { \
+                const uint8_t *qs_ = (R)[i].qs + 8 * ib32; \
+                const uint8_t *sg_ = (R)[i].signs + 4 * ib32; \
+                const uint32_t qh_ = (R)[i].qh[ib32]; \
+                uint64_t g0_ = (uint64_t)q4_iq3s_grid[qs_[0] | ((qh_ << 8) & 256u)] | ((uint64_t)q4_iq3s_grid[qs_[1] | ((qh_ << 7) & 256u)] << 32); \
+                uint64_t g1_ = (uint64_t)q4_iq3s_grid[qs_[2] | ((qh_ << 6) & 256u)] | ((uint64_t)q4_iq3s_grid[qs_[3] | ((qh_ << 5) & 256u)] << 32); \
+                uint64_t g2_ = (uint64_t)q4_iq3s_grid[qs_[4] | ((qh_ << 4) & 256u)] | ((uint64_t)q4_iq3s_grid[qs_[5] | ((qh_ << 3) & 256u)] << 32); \
+                uint64_t g3_ = (uint64_t)q4_iq3s_grid[qs_[6] | ((qh_ << 2) & 256u)] | ((uint64_t)q4_iq3s_grid[qs_[7] | ((qh_ << 1) & 256u)] << 32); \
+                int8x16_t wl_ = neon_apply_signs16(g0_, g1_, sg_[0], sg_[1]); \
+                int8x16_t wh_ = neon_apply_signs16(g2_, g3_, sg_[2], sg_[3]); \
+                acc_out = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wl_, x0), wh_, x1); \
+                sc_out = 1 + 2 * (int32_t)(((R)[i].scales[scl] >> sh) & 0xF); \
+            } while (0)
+
+            int32x4_t a0, a1, a2, a3;
+            int32_t sc_arr[4];
+            IQ3S_ROW(r0, a0, sc_arr[0]);
+            IQ3S_ROW(r1, a1, sc_arr[1]);
+            IQ3S_ROW(r2, a2, sc_arr[2]);
+            IQ3S_ROW(r3, a3, sc_arr[3]);
+            #undef IQ3S_ROW
 
             isum = vmlaq_s32(isum, neon_hsum4_s32(a0, a1, a2, a3), vld1q_s32(sc_arr));
         }
@@ -958,6 +1057,10 @@ static inline void vec_dot_4row_dispatch(
             vec_dot_iq3_xxs_4row(K, (const q4_block_iq3_xxs_t *)p0, (const q4_block_iq3_xxs_t *)p1,
                                     (const q4_block_iq3_xxs_t *)p2, (const q4_block_iq3_xxs_t *)p3, x_q8_k, out);
             return;
+        case Q4_DTYPE_IQ3_S:
+            vec_dot_iq3_s_4row(K, (const q4_block_iq3_s_t *)p0, (const q4_block_iq3_s_t *)p1,
+                                  (const q4_block_iq3_s_t *)p2, (const q4_block_iq3_s_t *)p3, x_q8_k, out);
+            return;
         case Q4_DTYPE_Q8_0:
             vec_dot_q8_0_4row(K, (const q4_block_q8_0_t *)p0, (const q4_block_q8_0_t *)p1,
                                  (const q4_block_q8_0_t *)p2, (const q4_block_q8_0_t *)p3, x_q8_0, out);
@@ -1142,6 +1245,44 @@ float q4_vec_dot_iq3_xxs(int k, const q4_block_iq3_xxs_t * restrict w, const q4_
             acc = vdotq_s32(acc, w1, vld1q_s8(xq + 16));
             isum += sc * vaddvq_s32(acc);
             qs += 8;
+            xq += 32;
+        }
+        sumf += d * (float)isum;
+    }
+    return sumf;
+}
+
+/* IQ3_S x Q8_K using NEON vdotq_s32 (grid magnitudes 1..15, scale = 1 + 2*nibble per 32-elem sub-block) */
+float q4_vec_dot_iq3_s(int k, const q4_block_iq3_s_t * restrict w, const q4_block_q8_k_t * restrict x) {
+    const int nb = k / QK_K;
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = q4_fp16_to_fp32(w[i].d) * x[i].d;
+        const uint8_t *qs = w[i].qs;
+        const uint8_t *qh = w[i].qh;
+        const uint8_t *signs = w[i].signs;
+        const int8_t *xq = x[i].qs;
+        int32_t isum = 0;
+
+        for (int ib32 = 0; ib32 < 8; ib32++) {
+            const int32_t sc = 1 + 2 * (int32_t)((w[i].scales[ib32 >> 1] >> (4 * (ib32 & 1))) & 0xF);
+            const uint32_t qhb = qh[ib32];
+
+            uint64_t g0 = (uint64_t)q4_iq3s_grid[qs[0] | ((qhb << 8) & 256u)] | ((uint64_t)q4_iq3s_grid[qs[1] | ((qhb << 7) & 256u)] << 32);
+            uint64_t g1 = (uint64_t)q4_iq3s_grid[qs[2] | ((qhb << 6) & 256u)] | ((uint64_t)q4_iq3s_grid[qs[3] | ((qhb << 5) & 256u)] << 32);
+            uint64_t g2 = (uint64_t)q4_iq3s_grid[qs[4] | ((qhb << 4) & 256u)] | ((uint64_t)q4_iq3s_grid[qs[5] | ((qhb << 3) & 256u)] << 32);
+            uint64_t g3 = (uint64_t)q4_iq3s_grid[qs[6] | ((qhb << 2) & 256u)] | ((uint64_t)q4_iq3s_grid[qs[7] | ((qhb << 1) & 256u)] << 32);
+
+            int8x16_t w0 = neon_apply_signs16(g0, g1, signs[0], signs[1]);
+            int8x16_t w1 = neon_apply_signs16(g2, g3, signs[2], signs[3]);
+
+            int32x4_t acc = vdupq_n_s32(0);
+            acc = vdotq_s32(acc, w0, vld1q_s8(xq + 0));
+            acc = vdotq_s32(acc, w1, vld1q_s8(xq + 16));
+            isum += sc * vaddvq_s32(acc);
+            qs += 8;
+            signs += 4;
             xq += 32;
         }
         sumf += d * (float)isum;
@@ -1453,6 +1594,7 @@ static inline void mv_run_range(const q4_mv_ctx_t *c, int r0, int r1) {
             case Q4_DTYPE_IQ2_XS:  yp[r] = q4_vec_dot_iq2_xs(K,  (const q4_block_iq2_xs_t *)wp,  c->x_q8_k); break;
             case Q4_DTYPE_IQ2_S:   yp[r] = q4_vec_dot_iq2_s(K,   (const q4_block_iq2_s_t *)wp,   c->x_q8_k); break;
             case Q4_DTYPE_IQ3_XXS: yp[r] = q4_vec_dot_iq3_xxs(K, (const q4_block_iq3_xxs_t *)wp, c->x_q8_k); break;
+            case Q4_DTYPE_IQ3_S:   yp[r] = q4_vec_dot_iq3_s(K,   (const q4_block_iq3_s_t *)wp,   c->x_q8_k); break;
             case Q4_DTYPE_Q8_0:    yp[r] = q4_vec_dot_q8_0(K,    (const q4_block_q8_0_t *)wp,    c->x_q8_0); break;
             case Q4_DTYPE_Q4_K:    yp[r] = q4_vec_dot_q4_k(K,    (const q4_block_q4_k_t *)wp,    c->x_q8_k); break;
             case Q4_DTYPE_Q5_K:    yp[r] = q4_vec_dot_q5_k(K,    (const q4_block_q5_k_t *)wp,    c->x_q8_k); break;
@@ -1870,6 +2012,55 @@ static inline void vec_dot_iq3_xxs_1x4(
 
             isum = vmlaq_n_s32(isum, neon_hsum4_s32(a0, a1, a2, a3), sc);
             qs += 8;
+            q0 += 32; q1 += 32; q2 += 32; q3 += 32;
+        }
+        sumf = vfmaq_f32(sumf, vcvtq_f32_s32(isum), dv);
+    }
+    vst1q_f32(out, sumf);
+}
+
+/* IQ3_S: one weight row x 4 Q8_K token rows (unpack weight ONCE per 4 tokens) */
+static inline void vec_dot_iq3_s_1x4(
+    int k,
+    const q4_block_iq3_s_t * restrict w,
+    const q4_block_q8_k_t * restrict x0,
+    const q4_block_q8_k_t * restrict x1,
+    const q4_block_q8_k_t * restrict x2,
+    const q4_block_q8_k_t * restrict x3,
+    float out[4]) {
+    const int nb = k / QK_K;
+    float32x4_t sumf = vdupq_n_f32(0.0f);
+
+    for (int i = 0; i < nb; i++) {
+        const float wd = q4_fp16_to_fp32(w[i].d);
+        const float xd_arr[4] = { x0[i].d, x1[i].d, x2[i].d, x3[i].d };
+        const float32x4_t dv = vmulq_n_f32(vld1q_f32(xd_arr), wd);
+        const uint8_t *qs = w[i].qs;
+        const uint8_t *qh = w[i].qh;
+        const uint8_t *signs = w[i].signs;
+        const int8_t *q0 = x0[i].qs, *q1 = x1[i].qs, *q2 = x2[i].qs, *q3 = x3[i].qs;
+        int32x4_t isum = vdupq_n_s32(0);
+
+        for (int ib32 = 0; ib32 < 8; ib32++) {
+            const int32_t sc = 1 + 2 * (int32_t)((w[i].scales[ib32 >> 1] >> (4 * (ib32 & 1))) & 0xF);
+            const uint32_t qhb = qh[ib32];
+
+            uint64_t g0 = (uint64_t)q4_iq3s_grid[qs[0] | ((qhb << 8) & 256u)] | ((uint64_t)q4_iq3s_grid[qs[1] | ((qhb << 7) & 256u)] << 32);
+            uint64_t g1 = (uint64_t)q4_iq3s_grid[qs[2] | ((qhb << 6) & 256u)] | ((uint64_t)q4_iq3s_grid[qs[3] | ((qhb << 5) & 256u)] << 32);
+            uint64_t g2 = (uint64_t)q4_iq3s_grid[qs[4] | ((qhb << 4) & 256u)] | ((uint64_t)q4_iq3s_grid[qs[5] | ((qhb << 3) & 256u)] << 32);
+            uint64_t g3 = (uint64_t)q4_iq3s_grid[qs[6] | ((qhb << 2) & 256u)] | ((uint64_t)q4_iq3s_grid[qs[7] | ((qhb << 1) & 256u)] << 32);
+
+            int8x16_t w0 = neon_apply_signs16(g0, g1, signs[0], signs[1]);
+            int8x16_t w1 = neon_apply_signs16(g2, g3, signs[2], signs[3]);
+
+            int32x4_t a0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(q0)), w1, vld1q_s8(q0 + 16));
+            int32x4_t a1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(q1)), w1, vld1q_s8(q1 + 16));
+            int32x4_t a2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(q2)), w1, vld1q_s8(q2 + 16));
+            int32x4_t a3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(q3)), w1, vld1q_s8(q3 + 16));
+
+            isum = vmlaq_n_s32(isum, neon_hsum4_s32(a0, a1, a2, a3), sc);
+            qs += 8;
+            signs += 4;
             q0 += 32; q1 += 32; q2 += 32; q3 += 32;
         }
         sumf = vfmaq_f32(sumf, vcvtq_f32_s32(isum), dv);
@@ -3137,6 +3328,11 @@ static inline void vec_dot_1xN_dispatch(
             vec_dot_iq3_xxs_1x4(K, (const q4_block_iq3_xxs_t *)wp,
                                 X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
                                 X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
+            return;
+        case Q4_DTYPE_IQ3_S:
+            vec_dot_iq3_s_1x4(K, (const q4_block_iq3_s_t *)wp,
+                              X_q8_k + (size_t)i0*nb8k, X_q8_k + (size_t)i1*nb8k,
+                              X_q8_k + (size_t)i2*nb8k, X_q8_k + (size_t)i3*nb8k, out);
             return;
         case Q4_DTYPE_Q4_K:
             vec_dot_q4_k_1x4(K, (const q4_block_q4_k_t *)wp,

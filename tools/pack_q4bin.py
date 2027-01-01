@@ -22,6 +22,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 
 Q4BIN_MAGIC       = 0x4E423451  # "Q4BN"
 Q4BIN_VERSION     = 2           # v2: contiguous 16KB-page-aligned [gate|up|down] experts
@@ -40,6 +41,15 @@ Q4_MAX_LAYERS     = 64
 Q4_MAX_PLE_NGRAM  = 8
 Q4_MAX_PLE_HEADS  = 32
 
+# Parallel HTTP Range fetching: single-stream HF CDN throughput is ~1-3 MB/s,
+# but N concurrent Range streams measure ~5.6 MB/s aggregate on this machine.
+# Sub-ranges are fetched fully into memory by workers (bounded to N+1 alive),
+# then the callback is fed IN ORDER from the main thread (cb is never called
+# concurrently, so sequential file writes stay correct).
+Q4_PARALLEL_STREAMS = 8
+Q4_STREAM_CHUNK     = 32 * 1024 * 1024
+Q4_PARALLEL_MIN     = 16 * 1024 * 1024  # only parallelize ranges >= this size
+
 # Map GGML type ID -> (q4_dtype_id, name, block_elems, block_bytes)
 GGML_TO_Q4 = {
     0:  (0,  "F32",     1,   4),
@@ -54,6 +64,7 @@ GGML_TO_Q4 = {
     17: (9,  "IQ2_XS",  256, 74),
     22: (10, "IQ2_S",   256, 82),
     18: (11, "IQ3_XXS", 256, 98),
+    21: (12, "IQ3_S",   256, 110),
 }
 
 DEFAULT_REPO   = "unsloth/Qwen4-35B-A3B-GGUF"
@@ -348,7 +359,33 @@ class HTTPByteSource:
                 if attempt >= 2:
                     self._resolve()
 
+    def _fetch_range(self, start, length, retries=6):
+        """Fetch one range fully into memory with read_range-style retry/backoff."""
+        end = start + length - 1
+        for attempt in range(retries):
+            try:
+                req = urllib.request.Request(
+                    self.resolved_url,
+                    headers=self._headers({"Range": f"bytes={start}-{end}"}),
+                )
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = resp.read()
+                    if len(data) != length:
+                        raise IOError(f"Short read: got {len(data)}, expected {length}")
+                    return data
+            except Exception as e:
+                if attempt == retries - 1:
+                    raise
+                wait = min(2 ** attempt, 16)
+                print(f"\n  [retry {attempt+1}/{retries}] range {start}-{end} error: {e}; sleeping {wait}s...", file=sys.stderr)
+                time.sleep(wait)
+                if attempt >= 2:
+                    self._resolve()
+
     def stream_range(self, start, length, cb, buf_size=4 * 1024 * 1024, retries=6):
+        if length >= Q4_PARALLEL_MIN:
+            self._stream_range_parallel(start, length, cb, retries=retries)
+            return
         done = 0
         while done < length:
             cur_start = start + done
@@ -375,6 +412,49 @@ class HTTPByteSource:
                     time.sleep(wait)
                     if attempt >= 2:
                         self._resolve()
+
+    def _stream_range_parallel(self, start, length, cb, retries=6):
+        """Parallel Range fetch with ordered, in-order cb delivery.
+
+        Splits [start, start+length) into Q4_STREAM_CHUNK sub-ranges, up to
+        Q4_PARALLEL_STREAMS concurrent fetchers, each pulling one sub-range into
+        memory (<= Q4_STREAM_CHUNK). The callback is only ever invoked from this
+        thread, in ascending sub-range order, so sequential writes remain correct.
+        At most Q4_PARALLEL_STREAMS + 1 sub-range buffers are alive at once.
+        """
+        n_chunks = (length + Q4_STREAM_CHUNK - 1) // Q4_STREAM_CHUNK
+        window = Q4_PARALLEL_STREAMS + 1
+
+        def sub(i):
+            s = start + i * Q4_STREAM_CHUNK
+            n = min(Q4_STREAM_CHUNK, start + length - s)
+            return s, n
+
+        with ThreadPoolExecutor(max_workers=Q4_PARALLEL_STREAMS) as pool:
+            in_flight = {}
+
+            def submit(i):
+                s, n = sub(i)
+                return pool.submit(self._fetch_range, s, n, retries)
+
+            for i in range(min(window, n_chunks)):
+                in_flight[i] = submit(i)
+
+            nxt = 0
+            nxt_submit = min(window, n_chunks)
+            try:
+                while nxt < n_chunks:
+                    fut = in_flight.pop(nxt)
+                    cb(fut.result())
+                    nxt += 1
+                    if nxt_submit < n_chunks:
+                        in_flight[nxt_submit] = submit(nxt_submit)
+                        nxt_submit += 1
+            except BaseException:
+                # Fail loudly: propagate, never skip a missing sub-range.
+                for f in in_flight.values():
+                    f.cancel()
+                raise
 
 
 class LocalByteSource:
@@ -405,15 +485,21 @@ class LocalByteSource:
 # ---------------------------------------------------------------------------
 
 class BufferedSourceReader:
-    def __init__(self, src, chunk_size=4 * 1024 * 1024):
+    def __init__(self, src, chunk_size=16 * 1024 * 1024):
         self.src = src
         self.chunk_size = chunk_size
         self.buf = bytearray()
         self.pos = 0
+        self.base = 0  # absolute file offset of buf[0]
 
     def ensure(self, n):
         while len(self.buf) - self.pos < n:
-            start = len(self.buf)
+            # Drop already-consumed bytes before growing the buffer
+            if self.pos >= self.chunk_size:
+                del self.buf[:self.pos]
+                self.base += self.pos
+                self.pos = 0
+            start = self.base + len(self.buf)
             to_read = min(self.chunk_size, self.src.size - start)
             if to_read <= 0:
                 raise EOFError("EOF reading GGUF header")
@@ -498,6 +584,26 @@ def parse_gguf_header(src):
         t["abs_offset"] = data_offset + t["rel_offset"]
     return kv, tensors, data_offset
 
+_GiB = 1024 * 1024 * 1024
+_HALF_GiB = _GiB // 2
+
+def progress_milestone(completed, total, label, state):
+    """Throttled progress print: at most every ~2s or every 512 MiB of bytes.
+
+    state is a dict shared across calls holding the last-print timestamp and
+    byte count.
+    """
+    now = time.time()
+    if (now - state.get("t", 0.0) < 2.0) and (completed - state.get("b", 0) < _HALF_GiB):
+        return
+    state["t"] = now
+    state["b"] = completed
+    if total <= 0:
+        return
+    pct = 100.0 * completed / total
+    print(f"      {label} packed {completed / _GiB:.1f} / {total / _GiB:.1f} GiB ({pct:.0f}%)", flush=True)
+
+
 def extract_hparams(kv):
     n_layers = int(kv["qwen4exp.block_count"]) - int(kv.get("qwen4exp.nextn_predict_layers", 0))
     rec_raw = kv.get("qwen4exp.attention.recurrent_layers", [])
@@ -553,9 +659,11 @@ def extract_hparams(kv):
 # Packing pipeline (Trunk -> model.q4bin, Engram -> model.engram)
 # ---------------------------------------------------------------------------
 
-def pack_trunk(src, out_path, state_path, skip_mtp=True, dry_run=False, max_range_mb=64):
-    print(f"[1/2] Parsing GGUF header for trunk ({format_bytes(src.size)})...")
-    kv, all_tensors, _ = parse_gguf_header(src)
+def pack_trunk(src, out_path, state_path, skip_mtp=True, dry_run=False, max_range_mb=64, parsed=None):
+    if parsed is None:
+        print(f"[1/2] Parsing GGUF header for trunk ({format_bytes(src.size)})...")
+        parsed = parse_gguf_header(src)
+    kv, all_tensors, _ = parsed
     hp = extract_hparams(kv)
     n_layers = hp["n_layers"]
 
@@ -608,6 +716,7 @@ def pack_trunk(src, out_path, state_path, skip_mtp=True, dry_run=False, max_rang
         done_set = set()
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     out_f = open(out_path, mode)
+    prog_state = {"t": 0.0, "b": 0}
     try:
         # Write header, tokenizer, and directory
         hdr = pack_q4bin_header(len(tensors), tok_offset, len(tok_blob), dir_offset, dir_size, data_offset, file_size, hp)
@@ -670,6 +779,7 @@ def pack_trunk(src, out_path, state_path, skip_mtp=True, dry_run=False, max_rang
                         out_f.write(payload)
                     completed_bytes += t["nbytes"]
                     session_bytes += t["nbytes"]
+            progress_milestone(completed_bytes, total_bytes, "Trunk", prog_state)
 
             for t in grp:
                 done_set.add(t["name"])
@@ -734,6 +844,8 @@ def pack_engram(src, out_path, state_path, dry_run=False, chunk_mb=64):
         chunk_size = chunk_mb * 1024 * 1024
         t0 = time.time()
         session_bytes = 0
+        prog_state = {"t": 0.0, "b": 0}
+        start_done_bytes = done_bytes
 
         while done_bytes < total_bytes:
             this_len = min(chunk_size, total_bytes - done_bytes)
@@ -742,6 +854,7 @@ def pack_engram(src, out_path, state_path, dry_run=False, chunk_mb=64):
                 nonlocal session_bytes
                 out_f.write(chunk)
                 session_bytes += len(chunk)
+                progress_milestone(start_done_bytes + session_bytes, total_bytes, "Engram", prog_state)
             src.stream_range(t["abs_offset"] + done_bytes, this_len, write_cb)
             done_bytes += this_len
             out_f.flush()
@@ -766,9 +879,11 @@ def pack_engram(src, out_path, state_path, dry_run=False, chunk_mb=64):
 # Synthetic mini-model generator for instant end-to-end C engine testing
 # ---------------------------------------------------------------------------
 
-def pack_mtp(src, out_path, state_path, dry_run=False, max_range_mb=64):
-    print(f"[MTP] Parsing GGUF header for blk.40 MTP head ({format_bytes(src.size)})...")
-    meta, all_tensors, data_off = parse_gguf_header(src)
+def pack_mtp(src, out_path, state_path, dry_run=False, max_range_mb=64, parsed=None):
+    if parsed is None:
+        print(f"[MTP] Parsing GGUF header for blk.40 MTP head ({format_bytes(src.size)})...")
+        parsed = parse_gguf_header(src)
+    meta, all_tensors, data_off = parsed
     hp = extract_hparams(meta)
 
     mtp_prefix = f"blk.{hp['n_layers']}."
@@ -827,6 +942,7 @@ def pack_mtp(src, out_path, state_path, dry_run=False, max_range_mb=64):
         completed_bytes = sum(t["nbytes"] for t in tensors if t["name"] in done_set)
         t0 = time.time()
         session_bytes = 0
+        prog_state = {"t": 0.0, "b": 0}
 
         for grp in groups:
             r_start = grp[0]["abs_offset"]
@@ -857,6 +973,7 @@ def pack_mtp(src, out_path, state_path, dry_run=False, max_range_mb=64):
                         out_f.write(payload)
                     completed_bytes += t["nbytes"]
                     session_bytes += t["nbytes"]
+            progress_milestone(completed_bytes, total_bytes, "MTP", prog_state)
 
             for t in grp:
                 done_set.add(t["name"])
@@ -979,6 +1096,9 @@ def generate_synthetic(out_dir):
         if dtype_id == 11: # IQ3_XXS
             blk = struct.pack("<H", 0x2400) + bytes([0x05] * 96)
             return blk * nb
+        if dtype_id == 12: # IQ3_S (2B fp16 d + 64B qs + 8B qh + 32B signs + 4B scales)
+            blk = struct.pack("<H", 0x2400) + bytes([0x05] * 64) + bytes([0x00] * 8) + bytes([0x11] * 32) + bytes([0x01] * 4)
+            return blk * nb
         # Q4_K / Q5_K / Q6_K
         blk = struct.pack("<H", 0x2400) + bytes([0x01] * (bb - 2))
         return blk * nb
@@ -990,7 +1110,8 @@ def generate_synthetic(out_dir):
         ("output_hc_up.weight", 3, [HC_LR, HC_DIM]),
         ("output.weight", 5, [H, V]),
     ]
-    exp_types = [8, 9, 10, 11]  # Exercise IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS across the 4 layers!
+    exp_types = [8, 9, 10, 12]  # One distinct IQ quant per layer (L=4): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S (new)
+
     for il in range(L):
         et = exp_types[il]
         tensor_defs += [
@@ -1337,9 +1458,14 @@ def main():
 
     if not args.only_engram:
         src1 = LocalByteSource(args.local_shard1) if args.local_shard1 else HTTPByteSource(f"{base_url}-00001-of-00002.gguf")
-        pack_trunk(src1, q4bin_path, state_path, skip_mtp=True, dry_run=args.dry_run)
+        # Parse shard1 header once and reuse for trunk + (optional) MTP
+        parsed1 = None
+        if args.with_mtp or args.dry_run:
+            print(f"[1/2] Parsing GGUF header for trunk ({format_bytes(src1.size)})...")
+            parsed1 = parse_gguf_header(src1)
+        pack_trunk(src1, q4bin_path, state_path, skip_mtp=True, dry_run=args.dry_run, parsed=parsed1)
         if args.with_mtp:
-            pack_mtp(src1, mtp_path, state_path, dry_run=args.dry_run)
+            pack_mtp(src1, mtp_path, state_path, dry_run=args.dry_run, parsed=parsed1)
 
     if not args.only_trunk:
         src2 = LocalByteSource(args.local_shard2) if args.local_shard2 else HTTPByteSource(f"{base_url}-00002-of-00002.gguf")

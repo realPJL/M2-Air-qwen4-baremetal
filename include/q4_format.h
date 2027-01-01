@@ -40,7 +40,8 @@ typedef enum q4_dtype {
     Q4_DTYPE_IQ2_XS  = 9,
     Q4_DTYPE_IQ2_S   = 10,
     Q4_DTYPE_IQ3_XXS = 11,
-    Q4_DTYPE_COUNT   = 12
+    Q4_DTYPE_IQ3_S   = 12,
+    Q4_DTYPE_COUNT   = 13
 } q4_dtype_t;
 
 /* Model hyperparameters stored in model.q4bin header */
@@ -174,7 +175,8 @@ static inline size_t q4_dtype_block_elems(q4_dtype_t t) {
         case Q4_DTYPE_IQ2_XXS:
         case Q4_DTYPE_IQ2_XS:
         case Q4_DTYPE_IQ2_S:
-        case Q4_DTYPE_IQ3_XXS: return 256;
+        case Q4_DTYPE_IQ3_XXS:
+        case Q4_DTYPE_IQ3_S:   return 256;
         default:               return 0;
     }
 }
@@ -193,6 +195,7 @@ static inline size_t q4_dtype_block_bytes(q4_dtype_t t) {
         case Q4_DTYPE_IQ2_XS:  return 74;
         case Q4_DTYPE_IQ2_S:   return 82;
         case Q4_DTYPE_IQ3_XXS: return 98;
+        case Q4_DTYPE_IQ3_S:   return 110;
         default:               return 0;
     }
 }

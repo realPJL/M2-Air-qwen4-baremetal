@@ -79,11 +79,20 @@ typedef struct __attribute__((packed)) {
     uint8_t  qs[3 * QK_K / 8];
 } q4_block_iq3_xxs_t;
 
+typedef struct __attribute__((packed)) {
+    uint16_t d;           /* FP16 scale */
+    uint8_t  qs[QK_K / 4];    /* 3-bit grid indices, low 8 bits (64 bytes) */
+    uint8_t  qh[QK_K / 32];   /* bit 8 of each group's index (8 bytes) */
+    uint8_t  signs[QK_K / 8]; /* one sign bit per element (32 bytes) */
+    uint8_t  scales[QK_K / 64]; /* 4-bit scales, 8 sub-blocks of 32 elems (4 bytes) */
+} q4_block_iq3_s_t;
+
 /* Codebook lookup tables (defined in q4_quant_tables.c) */
 extern const uint64_t q4_iq2xxs_grid[256];
 extern const uint64_t q4_iq2xs_grid[512];
 extern const uint64_t q4_iq2s_grid[1024];
 extern const uint32_t q4_iq3xxs_grid[256];
+extern const uint32_t q4_iq3s_grid[512];
 extern const uint8_t  q4_ksigns_iq2xs[128];
 extern const int8_t   q4_kvalues_iq4nl[16];
 extern const uint64_t q4_sign_mask8[256]; /* bit i == 1 -> byte i = 0xFF, else 0x00 */
@@ -158,6 +167,7 @@ float q4_vec_dot_iq2_xxs(int k, const q4_block_iq2_xxs_t * restrict w, const q4_
 float q4_vec_dot_iq2_xs(int k, const q4_block_iq2_xs_t * restrict w, const q4_block_q8_k_t * restrict x);
 float q4_vec_dot_iq2_s(int k, const q4_block_iq2_s_t * restrict w, const q4_block_q8_k_t * restrict x);
 float q4_vec_dot_iq3_xxs(int k, const q4_block_iq3_xxs_t * restrict w, const q4_block_q8_k_t * restrict x);
+float q4_vec_dot_iq3_s(int k, const q4_block_iq3_s_t * restrict w, const q4_block_q8_k_t * restrict x);
 float q4_vec_dot_bf16(int k, const uint16_t * restrict w, const float * restrict x);
 float q4_vec_dot_f16(int k, const uint16_t * restrict w, const float * restrict x);
 float q4_vec_dot_f32(int k, const float * restrict w, const float * restrict x);
@@ -268,7 +278,7 @@ void q4_matmul(
 static inline int q4_dtype_needs_q8k(q4_dtype_t t) {
     return t == Q4_DTYPE_Q4_K || t == Q4_DTYPE_Q5_K || t == Q4_DTYPE_Q6_K ||
            t == Q4_DTYPE_IQ2_XXS || t == Q4_DTYPE_IQ2_XS || t == Q4_DTYPE_IQ2_S ||
-           t == Q4_DTYPE_IQ3_XXS;
+           t == Q4_DTYPE_IQ3_XXS || t == Q4_DTYPE_IQ3_S;
 }
 static inline int q4_dtype_needs_q80(q4_dtype_t t) {
     return t == Q4_DTYPE_Q8_0 || t == Q4_DTYPE_IQ4_NL;
