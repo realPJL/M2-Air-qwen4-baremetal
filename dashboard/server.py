@@ -164,10 +164,33 @@ class Qwen4Engine:
                 return False
         return False
 
+    def _drain_after_abort(self):
+        """Consumer stopped before the engine's final event (e.g. browser closed mid-stream).
+        Stop the engine and discard its remaining stdout up to done/error so the next
+        request's stream starts clean instead of inheriting stale events."""
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        try:
+            self.proc.send_signal(signal.SIGUSR1)
+        except Exception:
+            pass
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                break
+            try:
+                ev = json.loads(line.decode("utf-8"))
+            except Exception:
+                continue
+            if ev.get("type") in ("done", "error"):
+                break
+
     def stream_generate(self, prompt, max_tokens=512, temp=0.6, top_k=20, top_p=0.95, seed=42, no_think=True, raw=False, reset_before=False):
         with self.lock:
             self.ensure_alive()
             self.busy = True
+            gen_sent = False
+            done_seen = False
             try:
                 if reset_before:
                     self.proc.stdin.write(b"RESET\n")
@@ -183,6 +206,7 @@ class Qwen4Engine:
                 self.proc.stdin.write(header)
                 self.proc.stdin.write(pb)
                 self.proc.stdin.flush()
+                gen_sent = True
 
                 while True:
                     line = self.proc.stdout.readline()
@@ -196,8 +220,11 @@ class Qwen4Engine:
                         self.ctx_used = int(ev["ctx_used"])
                     yield ev
                     if ev.get("type") in ("done", "error"):
+                        done_seen = True
                         break
             finally:
+                if gen_sent and not done_seen:
+                    self._drain_after_abort()
                 self.busy = False
 
     def stream_generate_cached(self, full_chatml, save_prefix_bytes=0, max_tokens=512, temp=0.6, top_k=20, top_p=0.95, seed=42):
@@ -205,6 +232,8 @@ class Qwen4Engine:
         with self.lock:
             self.ensure_alive()
             self.busy = True
+            gen_sent = False
+            done_seen = False
             try:
                 pb = full_chatml.encode("utf-8")
                 spb = max(0, min(int(save_prefix_bytes), len(pb)))
@@ -212,6 +241,7 @@ class Qwen4Engine:
                 self.proc.stdin.write(header)
                 self.proc.stdin.write(pb)
                 self.proc.stdin.flush()
+                gen_sent = True
 
                 while True:
                     line = self.proc.stdout.readline()
@@ -225,8 +255,11 @@ class Qwen4Engine:
                         self.ctx_used = int(ev["ctx_used"])
                     yield ev
                     if ev.get("type") in ("done", "error"):
+                        done_seen = True
                         break
             finally:
+                if gen_sent and not done_seen:
+                    self._drain_after_abort()
                 self.busy = False
 
     def stream_compact(self, focus="", max_summary_tokens=480):
@@ -239,6 +272,8 @@ class Qwen4Engine:
                 return
             self.busy = True
             t0 = time.time()
+            gen_sent = False
+            done_seen = False
             try:
                 focus_note = f"\nExtra focus requested by user: {focus.strip()}" if focus and focus.strip() else ""
                 compact_prompt = (
@@ -257,6 +292,7 @@ class Qwen4Engine:
                 self.proc.stdin.write(header)
                 self.proc.stdin.write(pb)
                 self.proc.stdin.flush()
+                gen_sent = True
 
                 summary_parts = []
                 while True:
@@ -272,9 +308,11 @@ class Qwen4Engine:
                             summary_parts.append(txt)
                             yield {"type": "compact_token", "text": txt}
                     elif et == "error":
+                        done_seen = True
                         yield ev
                         return
                     elif et == "done":
+                        done_seen = True
                         break
 
                 summary = "".join(summary_parts).strip()
@@ -311,6 +349,8 @@ class Qwen4Engine:
                     "rss_gib": self.last_rss,
                 }
             finally:
+                if gen_sent and not done_seen:
+                    self._drain_after_abort()
                 self.busy = False
 
     def close(self):
