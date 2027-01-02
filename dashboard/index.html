@@ -6,88 +6,104 @@
 <title>Qwen4-35B-A3B · Bare-Metal C11/NEON Dashboard</title>
 <style>
   :root {
-    --bg: #0b0f17;
-    --panel: #111827;
-    --panel-2: #161f31;
-    --border: #233049;
-    --text: #e5edf8;
-    --muted: #8b9bb8;
-    --accent: #38bdf8;
-    --green: #34d399;
-    --amber: #fbbf24;
-    --purple: #a78bfa;
-    --red: #f87171;
+    --bg: #0b0d14;
+    --panel: #11141c;
+    --panel-2: #1a1e28;
+    --border: rgba(238, 240, 245, 0.08);
+    --border-strong: rgba(238, 240, 245, 0.14);
+    --text: #eef0f5;
+    --secondary: #a3a9b8;
+    --muted: #7a8296;
+    --accent: #56d364;
+    --accent-ink: #06130a;
+    --good: #4cc38a;
+    --warn: #d29922;
+    --bad: #e5484d;
     --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    --r-s: 6px;
+    --r-m: 10px;
+    --r-l: 14px;
+    --ease: cubic-bezier(0.2, 0, 0, 1);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    background: radial-gradient(1200px 600px at 15% -10%, #162440 0%, var(--bg) 55%);
+    background: var(--bg);
     color: var(--text);
     font-family: var(--sans);
+    font-size: 14px;
     height: 100vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
   }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .ico {
+    width: 16px; height: 16px; flex: none;
+    fill: none; stroke: currentColor; stroke-width: 1.5;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
 
-  /* Header */
+  /* Header: 56px, quiet chrome */
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    padding: 12px 20px;
+    gap: 16px;
+    height: 56px;
+    padding: 0 24px;
     border-bottom: 1px solid var(--border);
-    background: rgba(11, 15, 23, 0.85);
-    backdrop-filter: blur(12px);
+    background: var(--panel);
     flex-shrink: 0;
   }
   .brand { display: flex; align-items: center; gap: 12px; }
+  /* Signature mark: 2x2 block tick, one lit pixel */
   .logo {
-    width: 34px; height: 34px; border-radius: 9px;
-    background: linear-gradient(135deg, #0ea5e9, #34d399);
-    display: grid; place-items: center;
-    font-family: var(--mono); font-weight: 800; font-size: 14px; color: #06101b;
-    box-shadow: 0 0 20px rgba(56, 189, 248, 0.25);
+    width: 28px; height: 28px;
+    display: grid;
+    grid-template-columns: 4px 4px;
+    gap: 2px;
+    place-content: center;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-s);
+    background: var(--panel-2);
   }
-  .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
-  .brand .sub { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
-  .hw-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .logo span { width: 4px; height: 4px; background: var(--secondary); }
+  .logo span:first-child { background: var(--accent); }
+  .brand h1 { font-size: 16px; font-weight: 500; letter-spacing: 0; }
+  .brand .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); margin-top: 1px; }
+  .hw-pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .pill {
-    font-family: var(--mono); font-size: 11px; padding: 4px 9px; border-radius: 999px;
+    font-family: var(--mono); font-size: 12px; padding: 4px 8px;
+    border-radius: var(--r-s);
     background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
   }
-  .pill strong { color: var(--text); font-weight: 600; }
+  .pill strong { color: var(--secondary); font-weight: 500; }
   .status-pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    color: var(--green); border-color: rgba(52, 211, 153, 0.35);
-    background: rgba(52, 211, 153, 0.08);
+    display: inline-flex; align-items: center; gap: 8px;
+    color: var(--good); border-color: transparent; background: transparent;
+    padding: 4px 4px;
   }
-  .status-pill.busy {
-    color: var(--amber); border-color: rgba(251, 191, 36, 0.35);
-    background: rgba(251, 191, 36, 0.08);
-  }
-  .dot {
-    width: 7px; height: 7px; border-radius: 50%; background: currentColor;
-    box-shadow: 0 0 8px currentColor;
-  }
+  .status-pill.busy { color: var(--muted); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
   .tag-box {
-    display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted);
+    display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted);
   }
   .tag-box input {
-    background: var(--panel); border: 1px solid var(--border); color: var(--accent);
-    font-family: var(--mono); font-size: 12px; padding: 4px 8px; border-radius: 6px; width: 175px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    font-family: var(--mono); font-size: 12px; padding: 4px 8px;
+    border-radius: var(--r-s); width: 160px; height: 28px;
   }
+  .tag-box input:focus { outline: none; border-color: var(--accent); }
 
-  /* Main 2-column grid */
+  /* Main: 2-column grid */
   main {
     flex: 1;
     min-height: 0;
     display: grid;
     grid-template-columns: minmax(420px, 1.12fr) minmax(420px, 1fr);
-    gap: 14px;
-    padding: 14px 18px;
+    gap: 16px;
+    padding: 16px 24px;
     overflow: hidden;
   }
   main > .card { min-height: 0; }
@@ -99,92 +115,103 @@
   .card {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: var(--r-l);
     display: flex;
     flex-direction: column;
     overflow: hidden;
   }
   .card-hdr {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-    padding: 10px 14px; border-bottom: 1px solid var(--border);
-    background: rgba(22, 31, 49, 0.55);
-    font-size: 12.5px; font-weight: 600; color: var(--text);
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    font-size: 13px; font-weight: 500; color: var(--secondary);
   }
-  .card-hdr span.muted { color: var(--muted); font-weight: 400; font-family: var(--mono); font-size: 11px; }
+  .card-hdr span.muted { color: var(--muted); font-weight: 400; font-family: var(--mono); font-size: 12px; }
 
-  /* Left: Chat & Benchmark Presets */
+  /* Left: chat and benchmark presets */
   .presets-bar {
-    display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px;
-    border-bottom: 1px solid var(--border); background: rgba(15, 22, 36, 0.65);
+    display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
   }
   .preset-btn {
-    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
-    font-size: 11.5px; padding: 5px 10px; border-radius: 7px; cursor: pointer;
-    transition: all 0.15s;
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--secondary);
+    font-family: var(--sans); font-size: 12px; height: 32px; padding: 0 12px;
+    border-radius: var(--r-m); cursor: pointer;
+    transition: border-color 120ms var(--ease), color 120ms var(--ease), background-color 120ms var(--ease);
   }
-  .preset-btn:hover { border-color: var(--accent); color: var(--accent); transform: translateY(-1px); }
-  .preset-btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+  .preset-btn .ico { color: var(--muted); }
+  .preset-btn:hover { border-color: var(--border-strong); color: var(--text); }
+  .preset-btn:hover .ico { color: var(--secondary); }
+  .preset-btn:active { background: #202531; }
+  .preset-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .preset-btn:focus-visible, .btn:focus-visible, .btn-ghost:focus-visible,
+  .tiny-btn:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px;
+  }
 
   .chat-scroll {
-    flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px;
+    flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 16px;
   }
   .empty-state {
-    margin: auto; text-align: center; max-width: 440px; color: var(--muted);
+    margin: auto; text-align: center; max-width: 420px; color: var(--muted);
     font-size: 13px; line-height: 1.6;
   }
-  .empty-state strong { color: var(--text); }
-  .msg { display: flex; flex-direction: column; gap: 6px; max-width: 96%; }
+  .empty-state strong { color: var(--secondary); font-weight: 500; }
+  .msg { display: flex; flex-direction: column; gap: 8px; max-width: 96%; }
   .msg.user { align-self: flex-end; }
   .msg.assistant { align-self: flex-start; width: 100%; }
   .bubble {
-    padding: 10px 13px; border-radius: 10px; font-size: 13.5px; line-height: 1.58;
+    padding: 12px; border-radius: var(--r-m); font-size: 13.5px; line-height: 1.58;
     word-break: break-word;
   }
   .msg.user .bubble {
-    background: #1a2d4a; border: 1px solid rgba(56, 189, 248, 0.35); color: #f0f7ff;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
   }
   .msg.assistant .bubble {
-    background: var(--panel-2); border: 1px solid var(--border);
+    background: transparent; border: 1px solid var(--border);
   }
   .bubble pre {
-    background: #090d14; border: 1px solid #1e2a40; border-radius: 7px;
-    padding: 10px; overflow-x: auto; margin: 8px 0; font-family: var(--mono); font-size: 12px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-s);
+    padding: 12px; overflow-x: auto; margin: 8px 0; font-family: var(--mono); font-size: 12px;
   }
-  .bubble code { font-family: var(--mono); font-size: 12px; background: rgba(56,189,248,0.12); padding: 1px 4px; border-radius: 4px; }
+  .bubble code { font-family: var(--mono); font-size: 12px; background: var(--panel-2); padding: 1px 4px; border-radius: 4px; }
   .bubble pre code { background: none; padding: 0; }
-  .bubble h1, .bubble h2, .bubble h3 { font-size: 14.5px; margin: 8px 0 4px; color: var(--accent); }
-  .bubble ul, .bubble ol { margin: 6px 0 6px 18px; }
+  .bubble h1, .bubble h2, .bubble h3 { font-size: 14px; font-weight: 500; margin: 12px 0 4px; color: var(--text); }
+  .bubble ul, .bubble ol { margin: 8px 0 8px 20px; }
   .think-box {
-    background: rgba(167, 139, 250, 0.08); border: 1px solid rgba(167, 139, 250, 0.25);
-    border-radius: 7px; padding: 7px 10px; margin-bottom: 8px; font-size: 12px; color: #c4b5fd;
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: var(--r-s); padding: 8px 12px; margin-bottom: 8px; font-size: 12px; color: var(--secondary);
   }
-  .think-box summary { cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--purple); }
+  .think-box summary { cursor: pointer; font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .msg-meta {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 0 2px;
+    gap: 8px; font-family: var(--mono); font-size: 12px; color: var(--muted); padding: 0 2px;
   }
   .msg-meta .save-btn {
-    background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.4);
-    color: var(--green); font-family: var(--mono); font-size: 11px; padding: 3px 9px;
-    border-radius: 6px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--panel-2); border: 1px solid var(--border);
+    color: var(--secondary); font-family: var(--sans); font-size: 12px; height: 28px; padding: 0 10px;
+    border-radius: var(--r-s); cursor: pointer;
+    transition: border-color 120ms var(--ease), color 120ms var(--ease);
   }
-  .msg-meta .save-btn:hover { background: rgba(52, 211, 153, 0.22); }
-  .msg-meta .save-btn.saved { color: var(--muted); border-color: var(--border); background: transparent; }
+  .msg-meta .save-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .msg-meta .save-btn.saved { color: var(--muted); }
 
   /* Composer */
   .composer {
     position: relative;
-    border-top: 1px solid var(--border); padding: 10px 12px; background: rgba(15, 22, 36, 0.85);
-    display: flex; flex-direction: column; gap: 8px;
+    border-top: 1px solid var(--border); padding: 12px 16px;
+    display: flex; flex-direction: column; gap: 12px;
   }
+  /* Slash-command palette above the input */
   .slash-menu {
     display: none;
     position: absolute;
-    left: 12px; right: 12px; bottom: calc(100% + 6px);
+    left: 16px; right: 16px; bottom: calc(100% + 6px);
     z-index: 40;
-    background: #121a2a;
-    border: 1px solid var(--border);
-    border-radius: 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-m);
     padding: 5px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
     max-height: 280px;
@@ -193,122 +220,138 @@
   .slash-menu.open { display: block; }
   .slash-item {
     display: flex; align-items: center; gap: 10px;
-    padding: 7px 10px; border-radius: 7px; cursor: pointer;
+    padding: 7px 10px; border-radius: var(--r-s); cursor: pointer;
     font-size: 13px; line-height: 1.3;
-    transition: background 0.1s;
+    transition: background-color 100ms var(--ease);
   }
   .slash-item:hover, .slash-item.active {
-    background: rgba(56, 189, 248, 0.14);
+    background: rgba(86, 211, 100, 0.12);
   }
   .slash-item .si-ico {
     width: 18px; text-align: center; font-size: 13px; color: var(--accent); flex-shrink: 0;
   }
   .slash-item .si-cmd {
-    font-family: var(--mono); font-weight: 600; color: var(--text); flex-shrink: 0;
+    font-family: var(--mono); font-weight: 500; color: var(--text); flex-shrink: 0;
   }
   .slash-item .si-arg {
-    font-family: var(--mono); font-size: 11.5px; color: var(--purple); flex-shrink: 0;
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted); flex-shrink: 0;
   }
   .slash-item .si-desc {
     color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .slash-hint {
     display: flex; justify-content: space-between; padding: 4px 10px 2px;
-    border-top: 1px solid rgba(255,255,255,0.06); margin-top: 4px;
+    border-top: 1px solid var(--border); margin-top: 4px;
     font-family: var(--mono); font-size: 10.5px; color: var(--muted);
   }
   .controls-row {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 11.5px; color: var(--muted);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 12px; color: var(--muted);
   }
-  .controls-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .controls-row label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
   .controls-row select, .controls-row input[type="number"] {
-    background: var(--panel); border: 1px solid var(--border); color: var(--text);
-    font-family: var(--mono); font-size: 11.5px; padding: 3px 6px; border-radius: 5px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--secondary);
+    font-family: var(--mono); font-size: 12px; height: 28px; padding: 0 8px; border-radius: var(--r-s);
   }
   .input-row { display: flex; gap: 8px; }
   textarea {
-    flex: 1; resize: none; height: 48px; background: var(--panel); border: 1px solid var(--border);
-    border-radius: 8px; color: var(--text); font-family: var(--sans); font-size: 13.5px;
-    padding: 10px 12px; outline: none;
+    flex: 1; resize: none; height: 48px; background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: var(--r-m); color: var(--text); font-family: var(--sans); font-size: 13.5px;
+    padding: 12px; outline: none;
+    transition: border-color 120ms var(--ease);
   }
   textarea:focus { border-color: var(--accent); }
+  textarea::placeholder { color: var(--muted); }
   .btn {
-    border: none; border-radius: 8px; padding: 0 15px; font-weight: 600; font-size: 12.5px;
-    cursor: pointer; transition: opacity 0.15s;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    border: none; border-radius: var(--r-m); padding: 0 16px; height: 48px;
+    font-family: var(--sans); font-weight: 500; font-size: 13px; cursor: pointer;
+    transition: background-color 120ms var(--ease), opacity 120ms var(--ease);
   }
-  .btn-primary { background: linear-gradient(135deg, #0ea5e9, #38bdf8); color: #05111d; }
-  .btn-danger { background: rgba(248, 113, 113, 0.15); border: 1px solid rgba(248, 113, 113, 0.45); color: var(--red); }
+  .btn-primary { background: var(--accent); color: var(--accent-ink); }
+  .btn-primary:hover { background: #6ade77; }
+  .btn-primary:active { background: #4cc05a; }
+  .btn-danger { background: var(--panel-2); border: 1px solid var(--border); color: var(--bad); height: 48px; }
+  .btn-danger:hover { border-color: rgba(229, 72, 77, 0.5); }
   .btn-ghost {
-    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
-    padding: 4px 10px; font-size: 11.5px; border-radius: 6px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--secondary);
+    height: 32px; padding: 0 12px; font-family: var(--sans); font-size: 12px;
+    border-radius: var(--r-m); cursor: pointer;
+    transition: border-color 120ms var(--ease), color 120ms var(--ease);
   }
-  .btn-ghost:hover { color: var(--text); border-color: var(--accent); }
-  .btn-ghost:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-ghost:hover { color: var(--text); border-color: var(--border-strong); }
+  .btn-ghost:disabled { opacity: 0.4; cursor: not-allowed; }
+  /* Signature: 2x2 pixel tick inside the Send button */
+  .tick { display: inline-grid; grid-template-columns: 4px 4px; gap: 2px; }
+  .tick i { width: 4px; height: 4px; background: currentColor; }
 
-  /* Right Pane: Telemetry & Benchmarks */
-  .right-col { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-height: 0; padding-right: 4px; padding-bottom: 8px; }
+  /* Right pane: telemetry */
+  .right-col { display: flex; flex-direction: column; gap: 16px; overflow-y: auto; min-height: 0; padding-bottom: 16px; }
   .right-col > * { flex-shrink: 0; }
-  .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
   .kpi {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    padding: 11px 13px; display: flex; flex-direction: column; gap: 4px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-l);
+    padding: 16px; display: flex; flex-direction: column; gap: 4px;
   }
-  .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-  .kpi .val { font-family: var(--mono); font-size: 22px; font-weight: 700; color: var(--text); }
-  .kpi .val.green { color: var(--green); }
+  .kpi .lbl { font-size: 12px; color: var(--muted); }
+  .kpi .val { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 26px; font-weight: 500; color: var(--text); line-height: 1.2; }
   .kpi .val.accent { color: var(--accent); }
-  .kpi .val.amber { color: var(--amber); }
-  .kpi .val.purple { color: var(--purple); }
-  .kpi .sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .kpi .sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
 
-  /* Memory Split Bar */
-  .mem-bar-wrap { padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; }
+  /* Memory bar */
+  .mem-bar-wrap { padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 8px; }
   .mem-bar {
-    height: 12px; border-radius: 6px; background: #0a101b; border: 1px solid var(--border);
+    height: 8px; border-radius: 4px; background: var(--panel-2);
     overflow: hidden; display: flex;
   }
-  .mem-seg-ram { background: linear-gradient(90deg, #0ea5e9, #34d399); transition: width 0.3s; }
+  .mem-seg-ram { background: var(--accent); transition: width 300ms var(--ease); }
   .mem-legend {
-    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px;
-    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
   }
 
   /* Chart */
-  .chart-wrap { padding: 10px 14px 12px; }
-  canvas#tpsChart { width: 100%; height: 138px; display: block; }
+  .chart-wrap { padding: 12px 16px 16px; }
+  canvas#tpsChart { width: 100%; height: 150px; display: block; }
 
-  /* Automated Evaluation Box */
+  /* Run summary */
   .eval-body {
-    padding: 11px 14px; font-size: 12.5px; line-height: 1.55; color: #cbd5e1;
-    display: flex; flex-direction: column; gap: 8px;
+    padding: 12px 16px 16px; font-size: 12.5px; line-height: 1.55; color: var(--secondary);
+    display: flex; flex-direction: column; gap: 12px;
   }
   .eval-bullets { list-style: none; display: flex; flex-direction: column; gap: 4px; }
-  .eval-bullets li::before { content: "▸ "; color: var(--green); font-weight: bold; }
-  .eval-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+  .eval-bullets li { position: relative; padding-left: 12px; }
+  .eval-bullets li::before {
+    content: ""; position: absolute; left: 0; top: 5px; width: 4px; height: 4px; background: var(--muted);
+  }
+  .eval-bullets strong { color: var(--text); font-weight: 500; }
+  .eval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
   /* Benchmarks table */
   .bench-list { max-height: 210px; overflow-y: auto; }
-  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
-  th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; background: rgba(22,31,49,0.5); position: sticky; top: 0; }
-  tr:hover td { background: rgba(56, 189, 248, 0.05); }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; }
+  th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; background: var(--panel); position: sticky; top: 0; }
+  tr:hover td { background: var(--panel-2); }
   .delta {
-    display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10.5px; margin-left: 4px;
+    display: inline-block; padding: 1px 4px; border-radius: 4px; font-size: 11px; margin-left: 4px;
   }
-  .delta.pos { background: rgba(52, 211, 153, 0.15); color: var(--green); }
-  .delta.neg { background: rgba(248, 113, 113, 0.15); color: var(--red); }
+  .delta.pos { color: var(--good); }
+  .delta.neg { color: var(--bad); }
   .base-badge {
-    background: rgba(56, 189, 248, 0.15); color: var(--accent); padding: 1px 6px; border-radius: 4px; font-size: 10px;
+    color: var(--muted); border: 1px solid var(--border); padding: 1px 4px; border-radius: 4px; font-size: 10px;
   }
   .tiny-btn {
     background: transparent; border: 1px solid var(--border); color: var(--muted);
-    font-family: var(--mono); font-size: 10px; padding: 2px 6px; border-radius: 4px; cursor: pointer;
+    font-family: var(--mono); font-size: 11px; height: 24px; padding: 0 6px; border-radius: 4px; cursor: pointer;
+    transition: color 120ms var(--ease), border-color 120ms var(--ease);
   }
-  .tiny-btn:hover { color: var(--text); border-color: var(--accent); }
+  .tiny-btn:hover { color: var(--text); border-color: var(--border-strong); }
   .toast {
-    position: fixed; bottom: 18px; right: 20px; background: #102a25; border: 1px solid var(--green);
-    color: var(--green); font-family: var(--mono); font-size: 12px; padding: 8px 14px;
-    border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 99;
+    position: fixed; bottom: 24px; right: 24px; background: var(--panel-2); border: 1px solid var(--border-strong);
+    color: var(--text); font-family: var(--mono); font-size: 12px; padding: 8px 12px;
+    border-radius: var(--r-m); opacity: 0; pointer-events: none;
+    transition: opacity 160ms var(--ease); z-index: 99;
   }
   .toast.show { opacity: 1; }
 </style>
@@ -317,20 +360,20 @@
 
 <header>
   <div class="brand">
-    <div class="logo">Q4</div>
+    <div class="logo" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
     <div>
       <h1>Qwen4-35B-A3B · Bare-Metal C11 Engine</h1>
-      <div class="sub">No llama.cpp · No Metal/SDK · Mixed IQ2/Q4K RAM Trunk + F_NOCACHE SSD Engram</div>
+      <div class="sub">C11 · ARM64 NEON · mmap trunk + SSD-streamed Engram</div>
     </div>
   </div>
   <div class="hw-pills" id="hwPills">
-    <span class="pill status-pill" id="statusPill"><span class="dot"></span><span id="statusText">Connecting...</span></span>
+    <span class="pill status-pill" id="statusPill"><span class="dot"></span><span id="statusText">Connecting…</span></span>
     <span class="pill" id="pillChip">Apple M2</span>
     <span class="pill" id="pillRam">16 GB RAM</span>
     <span class="pill" id="pillIsa">NEON DotProd + I8MM</span>
   </div>
   <div class="tag-box">
-    <span>Run Tag:</span>
+    <span>Run tag</span>
     <input id="runTagInput" type="text" value="v1.4.0" title="Label for saved benchmarks (e.g. v1.4.0, v1.4-auto)">
   </div>
 </header>
@@ -339,29 +382,41 @@
   <!-- LEFT: Chat & Presets -->
   <section class="card">
     <div class="card-hdr">
-      <span>Live Chat &amp; Standardized Benchmarks</span>
+      <span>Chat and benchmarks</span>
       <span class="muted" id="ctxStatus">Context: 0 / 8192 tok (0%)</span>
     </div>
 
     <div class="presets-bar" id="presetsBar">
-      <button class="preset-btn" data-preset="neon_en">⚡ Standard Bench (NEON)</button>
-      <button class="preset-btn" data-preset="code_c11">💻 Coding Bench (C11)</button>
-      <button class="preset-btn" data-preset="logic_think">🧠 Reasoning (Think)</button>
-      <button class="preset-btn" data-preset="engram_facts">📚 Engram Facts</button>
+      <button class="preset-btn" data-preset="neon_en">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        Standard bench (NEON)
+      </button>
+      <button class="preset-btn" data-preset="code_c11">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></svg>
+        Coding bench (C11)
+      </button>
+      <button class="preset-btn" data-preset="logic_think">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>
+        Reasoning (think)
+      </button>
+      <button class="preset-btn" data-preset="engram_facts">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        Engram facts
+      </button>
     </div>
 
     <div class="chat-scroll" id="chatScroll">
       <div class="empty-state" id="emptyState">
-        <strong>Ready for your bare-metal benchmark!</strong><br>
-        Click one of the <strong>standardized benchmarks</strong> above (deterministic seed 42 + fresh context, ideal for before/after comparisons) or type any prompt below.
+        <strong>Idle.</strong><br>
+        Run a benchmark preset above for a deterministic run (seed 42, fresh context), or type a prompt below.
       </div>
     </div>
 
     <div class="composer">
       <div class="slash-menu" id="slashMenu" role="listbox" aria-label="Slash commands"></div>
       <div class="controls-row">
-        <label><input type="checkbox" id="chkNoThink" checked> Direct Answer (No-Think)</label>
-        <label>Max Tokens:
+        <label><input type="checkbox" id="chkNoThink" checked> Direct answer (no-think)</label>
+        <label>Max tokens
           <select id="selMaxTok">
             <option value="256">256</option>
             <option value="512">512</option>
@@ -369,15 +424,15 @@
             <option value="2048">2048</option>
           </select>
         </label>
-        <label>Temp:
+        <label>Temp
           <select id="selTemp">
-            <option value="0.0" selected>0.0 (Greedy / Reproducible)</option>
-            <option value="0.6">0.6 (Creative)</option>
+            <option value="0.0" selected>0.0 · greedy</option>
+            <option value="0.6">0.6 · creative</option>
           </select>
         </label>
-        <label>Auto-Compact:
+        <label>Auto-Compact
           <select id="selAutoCompact" title="Automatically summarize &amp; compact context when usage reaches this threshold (normal chat only)">
-            <option value="0">OFF</option>
+            <option value="0">off</option>
             <option value="70">70%</option>
             <option value="75">75%</option>
             <option value="80" selected>80%</option>
@@ -385,73 +440,79 @@
             <option value="90">90%</option>
           </select>
         </label>
-        <div style="margin-left:auto;display:flex;gap:6px;">
-          <button class="btn-ghost" id="btnCompact" title="Summarize conversation &amp; reclaim context window (or type /compact in chat)">⚡ Compact</button>
-          <button class="btn-ghost" id="btnReset">↺ Reset Context</button>
+        <div style="margin-left:auto;display:flex;gap:8px;">
+          <button class="btn-ghost" id="btnCompact" title="Summarize conversation &amp; reclaim context window (or type /compact in chat)">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 14 6 6L22 4"/><path d="M22 4h-6"/><path d="M22 4v6"/></svg>
+            Compact
+          </button>
+          <button class="btn-ghost" id="btnReset" title="Reset context and DeltaNet/KV cache">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+            Reset context
+          </button>
         </div>
       </div>
       <div class="input-row">
-        <textarea id="promptInput" placeholder="Enter prompt or type / for commands… (Enter = Send, Shift+Enter = New line)"></textarea>
-        <button class="btn btn-primary" id="btnSend">Send</button>
+        <textarea id="promptInput" placeholder="Type a prompt or / for commands · Enter sends, Shift+Enter adds a line"></textarea>
+        <button class="btn btn-primary" id="btnSend"><span class="tick" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Send</button>
         <button class="btn btn-danger" id="btnStop" style="display:none;">Stop</button>
       </div>
     </div>
   </section>
 
-  <!-- RIGHT: Live Telemetry, Chart, Evaluation, Comparison -->
+  <!-- RIGHT: Live telemetry, chart, summary, comparison -->
   <section class="right-col">
     <div class="kpi-grid">
       <div class="kpi">
-        <div class="lbl">Decode Throughput</div>
-        <div class="val green" id="kpiDecode">– tok/s</div>
-        <div class="sub" id="kpiDecodeSub">Peak: – | Tokens: 0</div>
+        <div class="lbl">Decode throughput</div>
+        <div class="val accent mono" id="kpiDecode">– tok/s</div>
+        <div class="sub" id="kpiDecodeSub">Peak – · Tokens 0</div>
       </div>
       <div class="kpi">
         <div class="lbl">Prefill / TTFT</div>
-        <div class="val accent" id="kpiPrefill">– tok/s</div>
-        <div class="sub" id="kpiPrefillSub">TTFT: – | Prompt: 0 tok</div>
+        <div class="val mono" id="kpiPrefill">– tok/s</div>
+        <div class="sub" id="kpiPrefillSub">TTFT – · Prompt 0 tok</div>
       </div>
       <div class="kpi">
-        <div class="lbl">RAM Footprint (RSS)</div>
-        <div class="val purple" id="kpiRss">– GiB</div>
-        <div class="sub" id="kpiRssSub">of 16 GB Unified · 0 Swap</div>
+        <div class="lbl">RAM footprint (RSS)</div>
+        <div class="val mono" id="kpiRss">– GiB</div>
+        <div class="sub" id="kpiRssSub">of 16 GB unified · 0 swap</div>
       </div>
       <div class="kpi">
-        <div class="lbl">Engram SSD &amp; CPU</div>
-        <div class="val amber" id="kpiEngram">– ms/tok</div>
-        <div class="sub" id="kpiCpuSub">CPU: – % (8-Core) | Reads: 0</div>
+        <div class="lbl">Engram SSD</div>
+        <div class="val mono" id="kpiEngram">– ms/tok</div>
+        <div class="sub" id="kpiCpuSub">CPU – % · Reads 0</div>
       </div>
     </div>
 
-    <!-- Memory Architecture Visual -->
+    <!-- Memory architecture -->
     <div class="card">
       <div class="card-hdr">
-        <span>16 GB Unified Memory vs. SSD Engram</span>
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <span class="muted" id="memSummary">Trunk: 10.68 GiB q4bin v2 · Engram: 10.73 GiB F_NOCACHE</span>
-          <button class="tiny-btn" id="btnTogglePin" title="Toggle --pin-non-experts (~1.66 GiB hot non-expert weights in anonymous RAM)">Hot: OFF</button>
-          <select class="tiny-btn" id="selPinExp" title="Dynamic Cross-Layer Hot-Expert RAM Cache budget across all 40 layers (--pin-experts-gb)" style="background:var(--panel-2);">
-            <option value="0">Exp Cache: 0G</option>
-            <option value="1">Exp Cache: 1G (~30/L)</option>
-            <option value="2">Exp Cache: 2G (~60/L)</option>
-            <option value="3">Exp Cache: 3G (~90/L)</option>
+        <span>Unified memory and SSD Engram</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="muted" id="memSummary">Trunk: 10.60 GiB mmap · Engram: 10.73 GiB F_NOCACHE</span>
+          <button class="tiny-btn" id="btnTogglePin" title="Toggle --pin-non-experts (~1.66 GiB hot non-expert weights in anonymous RAM)">Hot: off</button>
+          <select class="tiny-btn" id="selPinExp" title="Dynamic cross-layer hot-expert RAM cache budget across all 40 layers (--pin-experts-gb)">
+            <option value="0">Expert cache: off</option>
+            <option value="1">Expert cache: 1G (~30/L)</option>
+            <option value="2">Expert cache: 2G (~60/L)</option>
+            <option value="3">Expert cache: 3G (~90/L)</option>
           </select>
-          <select class="tiny-btn" id="selThreads" title="Phase-aware thread profile: P-Cores for low-latency Decode, Hybrid P+E for Batched Prefill" style="background:var(--panel-2);">
-            <option value="4:8">Hybrid: 4P Dec / 8T PF</option>
-            <option value="4:7">Hybrid: 4P Dec / 7T PF</option>
-            <option value="4:4">P-Only: 4P / 4P</option>
+          <select class="tiny-btn" id="selThreads" title="Phase-aware thread profile: P-cores for low-latency decode, hybrid P+E for batched prefill">
+            <option value="4:8">Hybrid: 4P decode / 8T prefill</option>
+            <option value="4:7">Hybrid: 4P decode / 7T prefill</option>
+            <option value="4:4">P-only: 4P decode / 4P prefill</option>
             <option value="6:6">Uniform: 6T (4P+2E)</option>
             <option value="7:7">Uniform: 7T (4P+3E)</option>
             <option value="8:8">Uniform: 8T (4P+4E)</option>
           </select>
-          <select class="tiny-btn" id="selMtp" title="Native blk.40 Multi-Token Prediction lossless speculative decoding (--mtp)" style="background:var(--panel-2);">
+          <select class="tiny-btn" id="selMtp" title="Native blk.40 multi-token prediction, lossless speculative decoding (--mtp)">
             <option value="auto">MTP: Auto (1D↔3D)</option>
             <option value="1">MTP: 1D (B=2)</option>
             <option value="2">MTP: 2D (B=3)</option>
             <option value="3">MTP: 3D (B=4)</option>
-            <option value="0">MTP: OFF</option>
+            <option value="0">MTP: off</option>
           </select>
-          <select class="tiny-btn" id="selCtx" title="Max context window (--ctx; only ~29 MiB KV per 1K tokens thanks to 30 DeltaNet layers)" style="background:var(--panel-2);">
+          <select class="tiny-btn" id="selCtx" title="Max context window (--ctx; only ~29 MiB KV per 1K tokens thanks to 30 DeltaNet layers)">
             <option value="4096">Ctx: 4K</option>
             <option value="8192" selected>Ctx: 8K</option>
             <option value="16384">Ctx: 16K</option>
@@ -465,44 +526,44 @@
         </div>
         <div class="mem-legend">
           <span id="memLegendLeft">Active in RAM (RSS): – GiB / 16.0 GB</span>
-          <span style="color:var(--amber);">SSD-offloaded: 10.73 GiB Engram (20.5B Params)</span>
+          <span>SSD-offloaded: 10.73 GiB Engram (20.5B params)</span>
         </div>
       </div>
     </div>
 
-    <!-- Real-time tok/s Chart -->
+    <!-- Throughput chart -->
     <div class="card">
       <div class="card-hdr">
-        <span>Live Token Throughput (tok/s per token)</span>
-        <span class="muted" id="chartLegend">Green = Live · Dashed = Baseline</span>
+        <span>Decode throughput</span>
+        <span class="muted" id="chartLegend">Line: live · Dashed: baseline</span>
       </div>
       <div class="chart-wrap">
         <canvas id="tpsChart" width="620" height="150"></canvas>
       </div>
     </div>
 
-    <!-- Short Automated Evaluation & Share -->
+    <!-- Run summary -->
     <div class="card">
       <div class="card-hdr">
-        <span>Quick Evaluation &amp; Share</span>
-        <span class="muted" id="evalTag">Waiting for first run</span>
+        <span>Run summary</span>
+        <span class="muted" id="evalTag">No run yet</span>
       </div>
       <div class="eval-body">
         <ul class="eval-bullets" id="evalBullets">
-          <li>Run a standardized benchmark on the left to generate an automatic evaluation and shareable report.</li>
+          <li>Run a benchmark preset or a prompt to generate a summary and a shareable report.</li>
         </ul>
         <div class="eval-actions">
-          <button class="btn-ghost" id="btnCopyMd" disabled>📋 Copy Markdown Report</button>
-          <button class="btn-ghost" id="btnDownloadPng" disabled>🖼 Download Share Card (PNG)</button>
-          <button class="btn-ghost" id="btnSaveLatest" disabled>★ Save Run as Benchmark</button>
+          <button class="btn-ghost" id="btnCopyMd" disabled>Copy markdown</button>
+          <button class="btn-ghost" id="btnDownloadPng" disabled>Share card (PNG)</button>
+          <button class="btn-ghost" id="btnSaveLatest" disabled>Save run as benchmark</button>
         </div>
       </div>
     </div>
 
-    <!-- Saved Benchmarks Table -->
+    <!-- Saved benchmarks -->
     <div class="card">
       <div class="card-hdr">
-        <span>Saved Benchmarks (Before / After)</span>
+        <span>Saved benchmarks</span>
         <span class="muted" id="benchCount">0 saved</span>
       </div>
       <div class="bench-list">
@@ -520,7 +581,7 @@
             </tr>
           </thead>
           <tbody id="benchTbody">
-            <tr><td colspan="8" style="color:var(--muted);text-align:center;padding:14px;">No benchmarks saved yet.</td></tr>
+            <tr><td colspan="8" style="color:var(--muted);text-align:center;padding:16px;">No benchmarks saved.</td></tr>
           </tbody>
         </table>
       </div>
@@ -599,12 +660,12 @@ function renderMarkdown(raw) {
     if (thinkClose !== -1) {
       const th = body.slice(thinkOpen + 7, thinkClose).trim();
       if (th.length > 0) {
-        thinkHtml = `<details class="think-box"><summary>🧠 Thinking (${th.length} chars)</summary><div style="margin-top:6px;white-space:pre-wrap;">${escapeHtml(th)}</div></details>`;
+        thinkHtml = `<details class="think-box"><summary>Thinking · ${th.length} chars</summary><div style="margin-top:6px;white-space:pre-wrap;">${escapeHtml(th)}</div></details>`;
       }
       body = body.slice(0, thinkOpen) + body.slice(thinkClose + 8);
     } else {
       const th = body.slice(thinkOpen + 7).trim();
-      thinkHtml = `<details class="think-box" open><summary>🧠 Thinking…</summary><div style="margin-top:6px;white-space:pre-wrap;">${escapeHtml(th)}</div></details>`;
+      thinkHtml = `<details class="think-box" open><summary>Thinking…</summary><div style="margin-top:6px;white-space:pre-wrap;">${escapeHtml(th)}</div></details>`;
       body = body.slice(0, thinkOpen);
     }
   }
@@ -633,8 +694,8 @@ function renderMarkdown(raw) {
 function setStatus(text, busy) {
   $("statusText").textContent = text;
   $("statusPill").classList.toggle("busy", !!busy);
-  $("btnSend").style.display = busy ? "none" : "inline-block";
-  $("btnStop").style.display = busy ? "inline-block" : "none";
+  $("btnSend").style.display = busy ? "none" : "inline-flex";
+  $("btnStop").style.display = busy ? "inline-flex" : "none";
   document.querySelectorAll(".preset-btn").forEach(b => b.disabled = !!busy);
 }
 
@@ -648,7 +709,7 @@ function updateMemoryBar(rssGib, majflt) {
   $("memLegendLeft").textContent = `Active in RAM (RSS): ${rssGib.toFixed(2)} GiB / ${totalGb.toFixed(1)} GB (${pct.toFixed(0)}%)${pinTxt}`;
   $("kpiRss").textContent = `${rssGib.toFixed(2)} GiB`;
   const freeGb = Math.max(0, totalGb - rssGib);
-  const fltTxt = (majflt != null) ? ` · ${majflt} SSD faults` : (rssGib < 12.5 ? " · 0 Swap" : " · Tight");
+  const fltTxt = (majflt != null) ? ` · ${majflt} page faults` : (rssGib < 12.5 ? " · 0 swap" : " · tight");
   $("kpiRssSub").textContent = `~${freeGb.toFixed(1)} GB headroom${fltTxt}`;
 }
 
@@ -662,25 +723,25 @@ function drawChart(series, baselineSeries) {
   const maxY = Math.max(12, Math.ceil((Math.max(...allVals, 10) * 1.18) / 2) * 2);
   const maxX = Math.max(16, (series ? series.length : 0), (baselineSeries ? baselineSeries.length : 0));
 
-  const padL = 38, padR = 12, padT = 12, padB = 22;
+  const padL = 40, padR = 12, padT = 12, padB = 24;
   const cw = W - padL - padR, ch = H - padT - padB;
 
-  ctx.strokeStyle = "#1e293b";
+  ctx.strokeStyle = "rgba(238, 240, 245, 0.06)";
   ctx.lineWidth = 1;
-  ctx.font = "10px ui-monospace, monospace";
-  ctx.fillStyle = "#64748b";
+  ctx.font = "11px ui-monospace, monospace";
+  ctx.fillStyle = "#7a8296";
   for (let g = 0; g <= 4; g++) {
     const y = padT + ch * (1 - g / 4);
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
-    ctx.fillText((maxY * g / 4).toFixed(0), 6, y + 3);
+    ctx.fillText((maxY * g / 4).toFixed(0), 8, y + 4);
   }
 
   function plotLine(arr, color, dashed, fill) {
     if (!arr || arr.length < 2) return;
     ctx.save();
     ctx.strokeStyle = color;
-    ctx.lineWidth = dashed ? 1.5 : 2.2;
-    if (dashed) ctx.setLineDash([5, 4]);
+    ctx.lineWidth = dashed ? 1.5 : 2;
+    if (dashed) ctx.setLineDash([4, 4]);
     ctx.beginPath();
     arr.forEach((v, idx) => {
       const clamped = Math.min(maxY, Math.max(0, v));
@@ -693,33 +754,30 @@ function drawChart(series, baselineSeries) {
       ctx.lineTo(padL + ((arr.length - 1) / Math.max(1, maxX - 1)) * cw, padT + ch);
       ctx.lineTo(padL, padT + ch);
       ctx.closePath();
-      const grad = ctx.createLinearGradient(0, padT, 0, padT + ch);
-      grad.addColorStop(0, "rgba(52, 211, 153, 0.25)");
-      grad.addColorStop(1, "rgba(52, 211, 153, 0.0)");
-      ctx.fillStyle = grad;
+      ctx.fillStyle = "rgba(86, 211, 100, 0.08)";
       ctx.fill();
     }
     ctx.restore();
   }
 
   if (baselineSeries && baselineSeries.length > 1) {
-    plotLine(baselineSeries, "#64748b", true, false);
+    plotLine(baselineSeries, "#7a8296", true, false);
   }
   if (series && series.length > 1) {
-    plotLine(series, "#34d399", false, true);
+    plotLine(series, "#56d364", false, true);
   }
 
-  ctx.fillStyle = "#64748b";
-  ctx.fillText("Token #1", padL, H - 5);
-  ctx.fillText(`Token #${maxX}`, W - 62, H - 5);
+  ctx.fillStyle = "#7a8296";
+  ctx.fillText("Token 1", padL, H - 6);
+  ctx.fillText(`Token ${maxX}`, W - 76, H - 6);
 }
 
 function describeThreads(decT, pfT, hw) {
   const pc = (hw && hw.p_cores) ? hw.p_cores : 4;
   const d = decT || pc;
   const p = pfT || d;
-  const fmt = (n) => (n <= pc ? `${n} P-Cores` : `${pc}P+${n - pc}E (${n}t)`);
-  if (p > d) return `${fmt(d)} Decode / ${fmt(p)} Prefill`;
+  const fmt = (n) => (n <= pc ? `${n} P-cores` : `${pc}P+${n - pc}E (${n}t)`);
+  if (p > d) return `${fmt(d)} decode / ${fmt(p)} prefill`;
   return fmt(d);
 }
 
@@ -729,8 +787,8 @@ function updateEvaluation(run) {
   const engPerTok = (s.gen_tokens + s.prompt_tokens) > 0 ? (s.engram_wait_ms / (s.gen_tokens + s.prompt_tokens)) : 0;
   const tokMs = s.decode_tps > 0 ? (1000 / s.decode_tps) : 0;
   const hidePct = tokMs > 0 ? Math.max(0, Math.min(99.9, (1 - (engPerTok / tokMs)) * 100)) : 99.0;
-  const stopTxt = s.stop_reason === "eos" ? "Natural end (EOS)" :
-                  s.stop_reason === "length" ? `Token limit reached (${s.gen_tokens} tok)` : s.stop_reason;
+  const stopTxt = s.stop_reason === "eos" ? "end of sequence" :
+                  s.stop_reason === "length" ? `token limit (${s.gen_tokens} tok)` : s.stop_reason;
   const thrDesc = describeThreads(
     (run.params && run.params.threads) || serverInfo.engine.threads,
     (run.params && run.params.prefill_threads) || serverInfo.engine.prefill_threads,
@@ -739,30 +797,30 @@ function updateEvaluation(run) {
 
   $("evalTag").textContent = `${run.label} · ${run.preset_id}`;
   const bullets = [
-    `<strong>Decode:</strong> ${s.decode_tps.toFixed(2)} tok/s (${s.gen_tokens} tokens in ${(s.decode_ms/1000).toFixed(2)}s, ~${tokMs.toFixed(0)} ms/token) · Stop: ${stopTxt}`,
-    `<strong>Prefill &amp; TTFT:</strong> ${s.prefill_tps.toFixed(1)} tok/s (${s.prompt_tokens} prompt tokens, TTFT ${(s.ttft_ms/1000).toFixed(2)}s)`,
-    `<strong>Memory Efficiency:</strong> Only ${s.rss_gib.toFixed(2)} GiB RSS out of ${serverInfo.hardware.ram_gb} GB RAM – 10.73 GiB Engram fully streamed from SSD via F_NOCACHE (0 swap!)`,
-    `<strong>Engram Prefetching:</strong> ${s.engram_wait_ms.toFixed(1)} ms total wait across ${s.engram_reads} SSD reads (${engPerTok.toFixed(2)} ms/tok → ~${hidePct.toFixed(1)}% hidden behind Layer-0 compute)`,
-    `<strong>CPU Utilization:</strong> Avg ${s.cpu_pct.toFixed(1)}% total on ${serverInfo.hardware.chip} (${thrDesc})`
+    `<strong>Decode</strong> ${s.decode_tps.toFixed(2)} tok/s · ${s.gen_tokens} tokens in ${(s.decode_ms/1000).toFixed(2)}s · ~${tokMs.toFixed(0)} ms/token · stop: ${stopTxt}`,
+    `<strong>Prefill</strong> ${s.prefill_tps.toFixed(1)} tok/s · ${s.prompt_tokens} prompt tokens · TTFT ${(s.ttft_ms/1000).toFixed(2)}s`,
+    `<strong>Memory</strong> ${s.rss_gib.toFixed(2)} GiB RSS of ${serverInfo.hardware.ram_gb} GB · Engram ${(serverInfo.engine.engram_gib || 10.73)} GiB streamed from SSD via F_NOCACHE`,
+    `<strong>Engram prefetch</strong> ${s.engram_wait_ms.toFixed(1)} ms total wait across ${s.engram_reads} SSD reads (${engPerTok.toFixed(2)} ms/tok, ~${hidePct.toFixed(1)}% hidden behind Layer-0 compute)`,
+    `<strong>CPU</strong> ${s.cpu_pct.toFixed(1)}% average on ${serverInfo.hardware.chip} (${thrDesc})`
   ];
 
-  const mtpLbl = s.mtp_adaptive ? "Auto 1D↔3D" : `${s.mtp_drafts}D`;
   if (s.mtp_enabled && s.mtp_proposed > 0) {
-    bullets.push(`<strong>MTP Speculative Decoding (${mtpLbl}):</strong> ${s.mtp_accept_pct.toFixed(1)}% acceptance (${s.mtp_accepted}/${s.mtp_proposed} drafts) · 100% lossless blk.40 verification`);
+    const mtpLbl = s.mtp_adaptive ? "Auto 1D↔3D" : `${s.mtp_drafts}D`;
+    bullets.push(`<strong>MTP (${mtpLbl})</strong> ${s.mtp_accept_pct.toFixed(1)}% acceptance (${s.mtp_accepted}/${s.mtp_proposed} drafts) · lossless blk.40 verification`);
   }
   if (s.exp_cache_hit_pct != null && s.exp_cache_hit_pct >= 0) {
-    bullets.push(`<strong>Hot-Expert RAM Cache:</strong> ${s.exp_cache_hit_pct.toFixed(1)}% hit rate across all ${serverInfo.engine.layers || 40} layers (${serverInfo.engine.exp_cache_slots || "?"} slots/layer)`);
+    bullets.push(`<strong>Expert cache</strong> ${s.exp_cache_hit_pct.toFixed(1)}% hit rate across ${serverInfo.engine.layers || 40} layers (${serverInfo.engine.exp_cache_slots || "?"} slots/layer)`);
   }
   if (s.majflt != null) {
     const fltPerTok = (s.gen_tokens + s.prompt_tokens) > 0 ? (s.majflt / (s.gen_tokens + s.prompt_tokens)) : 0;
-    bullets.push(`<strong>SSD Page Faults (mmap):</strong> ${s.majflt.toLocaleString()} major faults (~${fltPerTok.toFixed(1)}/tok)`);
+    bullets.push(`<strong>Page faults</strong> ${s.majflt.toLocaleString()} major faults (~${fltPerTok.toFixed(1)}/tok)`);
   }
 
   const base = savedBenchmarks.find(b => b.id === baselineId);
   if (base && base.stats && base.stats.decode_tps > 0) {
     const dDec = ((s.decode_tps - base.stats.decode_tps) / base.stats.decode_tps) * 100;
     const sign = dDec >= 0 ? "+" : "";
-    bullets.push(`<strong>vs. Baseline (${base.label}):</strong> Decode ${sign}${dDec.toFixed(1)}% (${base.stats.decode_tps.toFixed(2)} → ${s.decode_tps.toFixed(2)} tok/s)`);
+    bullets.push(`<strong>vs baseline (${base.label})</strong> Decode ${sign}${dDec.toFixed(1)}% (${base.stats.decode_tps.toFixed(2)} → ${s.decode_tps.toFixed(2)} tok/s)`);
   }
 
   $("evalBullets").innerHTML = bullets.map(b => `<li>${b}</li>`).join("");
@@ -778,20 +836,20 @@ function buildMarkdownReport(run) {
   const lines = [
     `### Qwen4-35B-A3B Bare-Metal Benchmark (\`${run.label}\`)`,
     ``,
-    `- **Hardware:** ${hw.chip} (${hw.p_cores}P + ${hw.e_cores}E Cores, ${hw.ram_gb} GB Unified RAM)`,
-    `- **Engine:** Pure C11 + ARM64 NEON (DotProd/I8MM) + pthreads (0 SDKs, no llama.cpp)`,
-    `- **Model:** Qwen4-35B-A3B \`UD-IQ2_XXS\` (${serverInfo.engine.trunk_gib || 10.68} GiB q4bin v2 trunk + 10.73 GiB SSD-streamed Engram via \`F_NOCACHE\`)`,
+    `- **Hardware:** ${hw.chip} (${hw.p_cores}P + ${hw.e_cores}E cores, ${hw.ram_gb} GB unified RAM)`,
+    `- **Engine:** C11 + ARM64 NEON (DotProd/I8MM) + pthreads, no SDKs, no llama.cpp`,
+    `- **Model:** Qwen4-35B-A3B \`UD-IQ2_XXS\` (${(serverInfo.engine.trunk_gib || 11.09)} GiB RAM trunk + ${(serverInfo.engine.engram_gib || 10.73)} GiB SSD-streamed Engram via \`F_NOCACHE\`)`,
     `- **Prompt (${run.preset_id}):** "${run.prompt}"`,
     ``,
     `| Metric | Value |`,
     `| :--- | ---: |`,
-    `| **Decode Speed** | **${s.decode_tps.toFixed(2)} tok/s** (${s.gen_tokens} tok in ${(s.decode_ms/1000).toFixed(2)}s) |`,
-    `| **Prefill Speed** | **${s.prefill_tps.toFixed(1)} tok/s** (${s.prompt_tokens} tok, TTFT ${(s.ttft_ms/1000).toFixed(2)}s) |`,
-    `| **RAM Footprint (RSS)** | **${s.rss_gib.toFixed(2)} GiB** / ${hw.ram_gb} GB |`,
-    `| **Engram SSD Wait** | **${s.engram_wait_ms.toFixed(1)} ms** (${s.engram_reads} reads, ${engPerTok.toFixed(2)} ms/tok) |`,
-    ...(s.mtp_enabled && s.mtp_proposed > 0 ? [`| **MTP Speculative (${s.mtp_adaptive ? "Auto 1D↔3D" : s.mtp_drafts + "D"})** | **${s.mtp_accept_pct.toFixed(1)}%** (${s.mtp_accepted}/${s.mtp_proposed} accepted, lossless) |`] : []),
-    ...(s.majflt != null ? [`| **Major Page Faults (mmap)** | **${s.majflt}** (${((s.majflt) / Math.max(1, s.gen_tokens + s.prompt_tokens)).toFixed(1)}/tok) |`] : []),
-    `| **CPU Utilization** | **${s.cpu_pct.toFixed(1)}%** (${describeThreads((run.params && run.params.threads) || serverInfo.engine.threads, (run.params && run.params.prefill_threads) || serverInfo.engine.prefill_threads, hw)}) |`,
+    `| **Decode speed** | **${s.decode_tps.toFixed(2)} tok/s** (${s.gen_tokens} tok in ${(s.decode_ms/1000).toFixed(2)}s) |`,
+    `| **Prefill speed** | **${s.prefill_tps.toFixed(1)} tok/s** (${s.prompt_tokens} tok, TTFT ${(s.ttft_ms/1000).toFixed(2)}s) |`,
+    `| **RAM footprint (RSS)** | **${s.rss_gib.toFixed(2)} GiB** / ${hw.ram_gb} GB |`,
+    `| **Engram SSD wait** | **${s.engram_wait_ms.toFixed(1)} ms** (${s.engram_reads} reads, ${engPerTok.toFixed(2)} ms/tok) |`,
+    ...(s.mtp_enabled && s.mtp_proposed > 0 ? [`| **MTP speculative (${s.mtp_adaptive ? "Auto 1D↔3D" : s.mtp_drafts + "D"})** | **${s.mtp_accept_pct.toFixed(1)}%** (${s.mtp_accepted}/${s.mtp_proposed} accepted, lossless) |`] : []),
+    ...(s.majflt != null ? [`| **Major page faults (mmap)** | **${s.majflt}** (${((s.majflt) / Math.max(1, s.gen_tokens + s.prompt_tokens)).toFixed(1)}/tok) |`] : []),
+    `| **CPU utilization** | **${s.cpu_pct.toFixed(1)}%** (${describeThreads((run.params && run.params.threads) || serverInfo.engine.threads, (run.params && run.params.prefill_threads) || serverInfo.engine.prefill_threads, hw)}) |`,
   ];
   return lines.join("\n");
 }
@@ -801,70 +859,70 @@ function downloadShareCardPng(run) {
   c.width = 1200; c.height = 630;
   const ctx = c.getContext("2d");
 
-  const bg = ctx.createLinearGradient(0, 0, 1200, 630);
-  bg.addColorStop(0, "#0b1120");
-  bg.addColorStop(1, "#0f172a");
-  ctx.fillStyle = bg;
+  ctx.fillStyle = "#0b0d14";
   ctx.fillRect(0, 0, 1200, 630);
 
-  const bar = ctx.createLinearGradient(0, 0, 1200, 0);
-  bar.addColorStop(0, "#0ea5e9");
-  bar.addColorStop(1, "#34d399");
-  ctx.fillStyle = bar;
-  ctx.fillRect(0, 0, 1200, 6);
+  ctx.fillStyle = "#56d364";
+  ctx.fillRect(48, 56, 12, 12);
 
-  ctx.fillStyle = "#f8fafc";
-  ctx.font = "bold 36px -apple-system, sans-serif";
-  ctx.fillText("Qwen4-35B-A3B · Bare-Metal C11 / ARM64 NEON", 54, 78);
+  ctx.fillStyle = "#eef0f5";
+  ctx.font = "500 32px -apple-system, sans-serif";
+  ctx.fillText("Qwen4-35B-A3B · Bare-Metal C11 / ARM64 NEON", 72, 70);
 
-  ctx.fillStyle = "#94a3b8";
-  ctx.font = "20px ui-monospace, monospace";
+  ctx.fillStyle = "#7a8296";
+  ctx.font = "18px ui-monospace, monospace";
   const hw = serverInfo.hardware;
-  ctx.fillText(`${hw.chip} (${hw.ram_gb} GB RAM) · No llama.cpp · No Metal/SDK · Tag: ${run.label}`, 54, 114);
+  ctx.fillText(`${hw.chip} (${hw.ram_gb} GB RAM) · no llama.cpp, no Metal/SDK · tag ${run.label}`, 48, 110);
 
   const s = run.stats;
   const engPerTok = (s.gen_tokens + s.prompt_tokens) > 0 ? (s.engram_wait_ms / (s.gen_tokens + s.prompt_tokens)) : 0;
   const mtpSub = (s.mtp_enabled && s.mtp_proposed > 0) ? ` · MTP ${s.mtp_adaptive ? "Auto" : s.mtp_drafts + "D"} ${s.mtp_accept_pct.toFixed(0)}%` : "";
   const cards = [
-    { lbl: "DECODE SPEED", val: `${s.decode_tps.toFixed(2)} tok/s`, sub: `${s.gen_tokens} tok in ${(s.decode_ms/1000).toFixed(2)}s${mtpSub}`, col: "#34d399" },
-    { lbl: "PREFILL / TTFT", val: `${s.prefill_tps.toFixed(1)} tok/s`, sub: `TTFT ${(s.ttft_ms/1000).toFixed(2)}s (${s.prompt_tokens} tok)`, col: "#38bdf8" },
-    { lbl: "RAM FOOTPRINT", val: `${s.rss_gib.toFixed(2)} GiB`, sub: `of ${hw.ram_gb} GB · 10.7G Engram SSD`, col: "#a78bfa" },
-    { lbl: "ENGRAM SSD WAIT", val: `${engPerTok.toFixed(2)} ms/tok`, sub: `${s.engram_reads} SSD reads · CPU ${s.cpu_pct.toFixed(0)}%`, col: "#fbbf24" }
+    { lbl: "Decode speed", val: `${s.decode_tps.toFixed(2)} tok/s`, sub: `${s.gen_tokens} tok in ${(s.decode_ms/1000).toFixed(2)}s${mtpSub}`, col: "#56d364" },
+    { lbl: "Prefill / TTFT", val: `${s.prefill_tps.toFixed(1)} tok/s`, sub: `TTFT ${(s.ttft_ms/1000).toFixed(2)}s (${s.prompt_tokens} tok)`, col: "#eef0f5" },
+    { lbl: "RAM footprint", val: `${s.rss_gib.toFixed(2)} GiB`, sub: `of ${hw.ram_gb} GB · 10.73G Engram SSD`, col: "#eef0f5" },
+    { lbl: "Engram SSD wait", val: `${engPerTok.toFixed(2)} ms/tok`, sub: `${s.engram_reads} SSD reads · CPU ${s.cpu_pct.toFixed(0)}%`, col: "#eef0f5" }
   ];
   cards.forEach((k, idx) => {
-    const x = 54 + idx * 278, y = 152, w = 260, h = 136;
-    ctx.fillStyle = "#162033";
-    ctx.strokeStyle = "#263550";
-    ctx.lineWidth = 2;
+    const x = 48 + idx * 282, y = 152, w = 266, h = 136;
+    ctx.fillStyle = "#11141c";
+    ctx.strokeStyle = "rgba(238, 240, 245, 0.08)";
+    ctx.lineWidth = 1;
     ctx.beginPath(); ctx.roundRect(x, y, w, h, 14); ctx.fill(); ctx.stroke();
 
-    ctx.fillStyle = "#8b9bb8";
-    ctx.font = "bold 14px ui-monospace, monospace";
+    ctx.fillStyle = "#7a8296";
+    ctx.font = "13px ui-monospace, monospace";
     ctx.fillText(k.lbl, x + 18, y + 32, w - 36);
 
     ctx.fillStyle = k.col;
-    ctx.font = "bold 32px ui-monospace, monospace";
+    ctx.font = "500 30px ui-monospace, monospace";
     ctx.fillText(k.val, x + 18, y + 80, w - 36);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "12.5px ui-monospace, monospace";
-    ctx.fillText(k.sub, x + 18, y + 114, w - 36);
+    ctx.fillStyle = "#7a8296";
+    ctx.font = "12px ui-monospace, monospace";
+    ctx.fillText(k.sub, x + 18, y + 116, w - 36);
   });
 
-  ctx.fillStyle = "#162033";
-  ctx.strokeStyle = "#263550";
-  ctx.beginPath(); ctx.roundRect(54, 316, 1094, 210, 14); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#11141c";
+  ctx.strokeStyle = "rgba(238, 240, 245, 0.08)";
+  ctx.beginPath(); ctx.roundRect(48, 316, 1104, 210, 14); ctx.fill(); ctx.stroke();
 
-  ctx.fillStyle = "#cbd5e1";
-  ctx.font = "bold 15px ui-monospace, monospace";
-  ctx.fillText(`THROUGHPUT TIMELINE (${run.preset_id}) · Prompt: "${run.prompt.slice(0, 68)}${run.prompt.length > 68 ? "…" : ""}"`, 74, 348);
+  ctx.fillStyle = "#a3a9b8";
+  ctx.font = "13px ui-monospace, monospace";
+  ctx.fillText(`Throughput over decode (${run.preset_id}) · prompt: "${run.prompt.slice(0, 68)}${run.prompt.length > 68 ? "…" : ""}"`, 70, 348);
 
   const series = run.tps_series || [];
   if (series.length > 1) {
     const maxY = Math.max(12, Math.max(...series) * 1.15);
-    const px = 80, py = 368, pw = 1040, ph = 134;
-    ctx.strokeStyle = "#34d399";
-    ctx.lineWidth = 3;
+    const px = 70, py = 368, pw = 1060, ph = 134;
+    ctx.strokeStyle = "rgba(238, 240, 245, 0.06)";
+    ctx.lineWidth = 1;
+    for (let g = 0; g <= 2; g++) {
+      const y = py + ph * g / 2;
+      ctx.beginPath(); ctx.moveTo(px, y); ctx.lineTo(px + pw, y); ctx.stroke();
+    }
+    ctx.strokeStyle = "#56d364";
+    ctx.lineWidth = 2;
     ctx.beginPath();
     series.forEach((v, i) => {
       const x = px + (i / (series.length - 1)) * pw;
@@ -874,22 +932,22 @@ function downloadShareCardPng(run) {
     ctx.stroke();
   }
 
-  ctx.fillStyle = "#64748b";
-  ctx.font = "16px ui-monospace, monospace";
-  ctx.fillText(`35B MoE (3B active, 256 experts) + 20.5B Engram · 30 Gated DeltaNet + 10 QSA + 4-Stream Hyper-Connections · ${new Date().toISOString().slice(0,10)}`, 54, 582);
+  ctx.fillStyle = "#7a8296";
+  ctx.font = "14px ui-monospace, monospace";
+  ctx.fillText(`35B MoE (3B active, 256 experts) + 20.5B Engram · 30 gated DeltaNet + 10 QSA + 4-stream Hyper-Connections · ${new Date().toISOString().slice(0,10)}`, 48, 582);
 
   const a = document.createElement("a");
   a.download = `qwen4-benchmark-${run.label}-${run.preset_id}.png`;
   a.href = c.toDataURL("image/png");
   a.click();
-  showToast("Share Card PNG downloaded!");
+  showToast("Share card downloaded");
 }
 
 function renderBenchmarksTable() {
   const tb = $("benchTbody");
   $("benchCount").textContent = `${savedBenchmarks.length} saved`;
   if (savedBenchmarks.length === 0) {
-    tb.innerHTML = `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:14px;">No benchmarks saved yet.</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:16px;">No benchmarks saved.</td></tr>`;
     return;
   }
   if (!baselineId && savedBenchmarks.length > 0) {
@@ -911,16 +969,16 @@ function renderBenchmarksTable() {
     return `<tr>
       <td><strong>${escapeHtml(b.label)}</strong> ${isBase ? '<span class="base-badge">BASE</span>' : ''}</td>
       <td>${escapeHtml(b.preset_id || "custom")}</td>
-      <td style="color:var(--green);">${(s.decode_tps||0).toFixed(2)} t/s${deltaHtml}</td>
-      <td style="color:var(--accent);">${(s.prefill_tps||0).toFixed(1)} t/s</td>
+      <td style="color:var(--accent);">${(s.decode_tps||0).toFixed(2)} t/s${deltaHtml}</td>
+      <td style="color:var(--secondary);">${(s.prefill_tps||0).toFixed(1)} t/s</td>
       <td>${(s.rss_gib||0).toFixed(2)}G</td>
       <td>${fltTxt}</td>
       <td>${engMs}</td>
       <td>
         <button class="tiny-btn" onclick="setBaseline('${b.id}')" title="Set as comparison baseline">Base</button>
-        <button class="tiny-btn" onclick="downloadBenchPng('${b.id}')" title="Download Share Card PNG">PNG</button>
-        <button class="tiny-btn" onclick="copyBenchMd('${b.id}')" title="Copy Markdown report">MD</button>
-        <button class="tiny-btn" onclick="deleteBench('${b.id}')" title="Delete">✕</button>
+        <button class="tiny-btn" onclick="downloadBenchPng('${b.id}')" title="Download share card PNG">PNG</button>
+        <button class="tiny-btn" onclick="copyBenchMd('${b.id}')" title="Copy markdown report">MD</button>
+        <button class="tiny-btn" onclick="deleteBench('${b.id}')" title="Delete">×</button>
       </td>
     </tr>`;
   }).join("");
@@ -932,14 +990,14 @@ window.setBaseline = function(id) {
   const base = savedBenchmarks.find(b => b.id === baselineId);
   drawChart(liveSeries, base ? base.tps_series : null);
   if (latestRun) updateEvaluation(latestRun);
-  showToast("Baseline updated for comparison");
+  showToast("Baseline updated");
 };
 
 window.copyBenchMd = function(id) {
   const b = savedBenchmarks.find(x => x.id === id);
   if (!b) return;
   navigator.clipboard.writeText(buildMarkdownReport(b));
-  showToast("Markdown report copied to clipboard!");
+  showToast("Markdown report copied");
 };
 
 window.downloadBenchPng = function(id) {
@@ -962,9 +1020,9 @@ async function saveRun(run, btnEl) {
     body: JSON.stringify(payload)
   });
   if (res.ok) {
-    if (btnEl) { btnEl.textContent = "✓ Saved"; btnEl.classList.add("saved"); btnEl.disabled = true; }
+    if (btnEl) { btnEl.textContent = "Saved"; btnEl.classList.add("saved"); btnEl.disabled = true; }
     await loadBenchmarks();
-    showToast(`Benchmark "${payload.label}" saved!`);
+    showToast(`Benchmark "${payload.label}" saved`);
   }
 }
 
@@ -990,8 +1048,8 @@ function updateCtxStatus(used, max) {
   const el = $("ctxStatus");
   el.textContent = `Context: ${u.toLocaleString()} / ${m.toLocaleString()} tok (${pct.toFixed(0)}%)`;
   const thr = getAutoCompactThreshold();
-  if (pct >= 92) el.style.color = "var(--red)";
-  else if ((thr > 0 && pct >= thr) || pct >= 75) el.style.color = "var(--amber)";
+  if (pct >= 92) el.style.color = "var(--bad)";
+  else if ((thr > 0 && pct >= thr) || pct >= 75) el.style.color = "var(--warn)";
   else el.style.color = "var(--muted)";
 }
 
@@ -1001,7 +1059,7 @@ async function loadInfo() {
   const hw = serverInfo.hardware;
   const eng = serverInfo.engine;
   $("pillChip").innerHTML = `<strong>${hw.chip}</strong> (${hw.p_cores}P+${hw.e_cores}E)`;
-  $("pillRam").innerHTML = `<strong>${hw.ram_gb} GB</strong> Unified`;
+  $("pillRam").innerHTML = `<strong>${hw.ram_gb} GB</strong> unified`;
   $("pillIsa").innerHTML = `NEON ${hw.dotprod ? "DotProd" : ""} ${hw.i8mm ? "+ I8MM" : ""}`;
   $("runTagInput").value = eng.tag || "v1-baseline";
   updateCtxStatus(eng.ctx_used || 0, eng.ctx || 8192);
@@ -1016,14 +1074,14 @@ async function loadInfo() {
     : `${eng.trunk_gib || 10.68} GiB mmap (MADV_RANDOM)`;
   $("memSummary").textContent = `Trunk: ${pinDesc} · Engram: ${eng.engram_gib} GiB F_NOCACHE`;
   const pinBtn = $("btnTogglePin");
-  pinBtn.textContent = pinOn ? `Hot: ON (${(eng.pinned_gib || 1.66).toFixed(2)}G)` : "Hot: OFF";
-  pinBtn.style.borderColor = pinOn ? "var(--purple)" : "var(--border)";
-  pinBtn.style.color = pinOn ? "var(--purple)" : "var(--muted)";
+  pinBtn.textContent = pinOn ? `Hot: on (${(eng.pinned_gib || 1.66).toFixed(2)}G)` : "Hot: off";
+  pinBtn.style.borderColor = pinOn ? "var(--accent)" : "var(--border)";
+  pinBtn.style.color = pinOn ? "var(--accent)" : "var(--muted)";
   const selExp = $("selPinExp");
   const curExpOpt = Math.round(eng.pin_experts_gb || 0);
   selExp.value = String(Math.min(3, Math.max(0, curExpOpt)));
-  selExp.style.borderColor = curExpOpt > 0 ? "var(--purple)" : "var(--border)";
-  selExp.style.color = curExpOpt > 0 ? "var(--purple)" : "var(--muted)";
+  selExp.style.borderColor = curExpOpt > 0 ? "var(--accent)" : "var(--border)";
+  selExp.style.color = curExpOpt > 0 ? "var(--accent)" : "var(--muted)";
   const selThr = $("selThreads");
   const curDecT = eng.threads || hw.p_cores || 4;
   const curPfT  = eng.prefill_threads || curDecT;
@@ -1031,7 +1089,7 @@ async function loadInfo() {
   if (![...selThr.options].some(o => o.value === curVal)) {
     const opt = document.createElement("option");
     opt.value = curVal;
-    opt.textContent = curPfT > curDecT ? `Hybrid: ${curDecT}d / ${curPfT}p` : `Threads: ${curDecT}t`;
+    opt.textContent = curPfT > curDecT ? `Hybrid: ${curDecT}P decode / ${curPfT}T prefill` : `Threads: ${curDecT}t`;
     selThr.appendChild(opt);
   }
   selThr.value = curVal;
@@ -1044,10 +1102,10 @@ async function loadInfo() {
   selMtp.disabled = !mtpAvail;
   selMtp.value = mtpMode;
   selMtp.title = mtpAvail
-    ? "Native blk.40 Multi-Token Prediction lossless speculative decoding (--mtp)"
+    ? "Native blk.40 multi-token prediction, lossless speculative decoding (--mtp)"
     : "weights/model.mtp not found (pack via python3 tools/pack_q4bin.py --only-mtp --out-dir weights)";
-  selMtp.style.borderColor = mtpOn ? "var(--green)" : "var(--border)";
-  selMtp.style.color = mtpOn ? "var(--green)" : "var(--muted)";
+  selMtp.style.borderColor = mtpOn ? "var(--accent)" : "var(--border)";
+  selMtp.style.color = mtpOn ? "var(--accent)" : "var(--muted)";
   const selCtx = $("selCtx");
   const curCtx = Number(eng.ctx || 8192);
   if (![...selCtx.options].some(o => Number(o.value) === curCtx)) {
@@ -1066,7 +1124,7 @@ async function loadInfo() {
 async function runPrompt(prompt, opts = {}) {
   if (isGenerating || !prompt.trim()) return;
   isGenerating = true;
-  setStatus("Prefilling...", true);
+  setStatus("Prefilling…", true);
 
   const empty = $("emptyState");
   if (empty) empty.remove();
@@ -1133,11 +1191,11 @@ async function runPrompt(prompt, opts = {}) {
         const ev = JSON.parse(chunk.slice(6));
 
         if (ev.type === "prefill_start") {
-          setStatus(`Prefill (${ev.prompt_tokens} tok)...`, true);
+          setStatus(`Prefill · ${ev.prompt_tokens} tok`, true);
         } else if (ev.type === "prefill_done") {
-          setStatus("Decoding...", true);
+          setStatus("Decoding…", true);
           $("kpiPrefill").textContent = `${ev.prefill_tps.toFixed(1)} tok/s`;
-          $("kpiPrefillSub").textContent = `Prefill: ${(ev.prefill_ms/1000).toFixed(2)}s | Prompt: ${ev.prompt_tokens} tok`;
+          $("kpiPrefillSub").textContent = `Prefill ${(ev.prefill_ms/1000).toFixed(2)}s · Prompt ${ev.prompt_tokens} tok`;
           updateMemoryBar(ev.rss_gib);
           $("ctxStatus").textContent = `Context: ${ev.ctx_used} / ${serverInfo.engine.ctx} tok`;
           aBubble.innerHTML = "";
@@ -1150,8 +1208,8 @@ async function runPrompt(prompt, opts = {}) {
             if (ev.inst_tps > peakTps) peakTps = ev.inst_tps;
           }
           $("kpiDecode").textContent = `${(ev.avg_tps || ev.inst_tps).toFixed(2)} tok/s`;
-          $("kpiDecodeSub").textContent = `Peak: ${peakTps.toFixed(1)} | Tokens: ${ev.step}`;
-          $("kpiCpuSub").textContent = `CPU: ${ev.cpu_pct.toFixed(1)}% (8-Core) | Live`;
+          $("kpiDecodeSub").textContent = `Peak ${peakTps.toFixed(1)} · Tokens ${ev.step}`;
+          $("kpiCpuSub").textContent = `CPU ${ev.cpu_pct.toFixed(1)}% · live`;
           updateMemoryBar(ev.rss_gib);
           if (liveSeries.length % 2 === 0 || liveSeries.length < 10) {
             drawChart(liveSeries, baseSeries);
@@ -1161,12 +1219,12 @@ async function runPrompt(prompt, opts = {}) {
           const engPerTok = (ev.gen_tokens + ev.prompt_tokens) > 0
             ? (ev.engram_wait_ms / (ev.gen_tokens + ev.prompt_tokens)) : 0;
           $("kpiDecode").textContent = `${ev.decode_tps.toFixed(2)} tok/s`;
-          const mtpPart = (ev.mtp_enabled && ev.mtp_proposed > 0) ? ` | MTP ${ev.mtp_adaptive ? "Auto" : ev.mtp_drafts + "D"}: ${ev.mtp_accept_pct.toFixed(0)}%` : "";
-          $("kpiDecodeSub").textContent = `Peak: ${peakTps.toFixed(1)} | Tokens: ${ev.gen_tokens} (${ev.stop_reason})${mtpPart}`;
+          const mtpPart = (ev.mtp_enabled && ev.mtp_proposed > 0) ? ` · MTP ${ev.mtp_adaptive ? "Auto" : ev.mtp_drafts + "D"} ${ev.mtp_accept_pct.toFixed(0)}%` : "";
+          $("kpiDecodeSub").textContent = `Peak ${peakTps.toFixed(1)} · ${ev.gen_tokens} tok (${ev.stop_reason})${mtpPart}`;
           $("kpiPrefill").textContent = `${ev.prefill_tps.toFixed(1)} tok/s`;
-          $("kpiPrefillSub").textContent = `TTFT: ${(ev.ttft_ms/1000).toFixed(2)}s | Prompt: ${ev.prompt_tokens} tok`;
+          $("kpiPrefillSub").textContent = `TTFT ${(ev.ttft_ms/1000).toFixed(2)}s · Prompt ${ev.prompt_tokens} tok`;
           $("kpiEngram").textContent = `${engPerTok.toFixed(2)} ms/tok`;
-          $("kpiCpuSub").textContent = `CPU: ${ev.cpu_pct.toFixed(1)}% | ${ev.engram_reads} SSD Reads (${ev.engram_wait_ms.toFixed(1)} ms)`;
+          $("kpiCpuSub").textContent = `CPU ${ev.cpu_pct.toFixed(1)}% · ${ev.engram_reads} reads (${ev.engram_wait_ms.toFixed(1)} ms)`;
           updateCtxStatus(ev.ctx_used, serverInfo.engine.ctx);
           updateMemoryBar(ev.rss_gib, ev.majflt);
 
@@ -1183,23 +1241,23 @@ async function runPrompt(prompt, opts = {}) {
 
           const saveBtn = document.createElement("button");
           saveBtn.className = "save-btn";
-          saveBtn.textContent = "★ Save as Benchmark";
+          saveBtn.textContent = "Save as benchmark";
           const captured = latestRun;
           saveBtn.onclick = () => saveRun(captured, saveBtn);
 
           const infoSpan = document.createElement("span");
-          const fltPart = ev.majflt != null ? ` · ${ev.majflt} SSD faults` : "";
+          const fltPart = ev.majflt != null ? ` · ${ev.majflt} page faults` : "";
           const mtpMeta = (ev.mtp_enabled && ev.mtp_proposed > 0) ? ` · MTP ${ev.mtp_adaptive ? "Auto" : ev.mtp_drafts + "D"} ${ev.mtp_accept_pct.toFixed(1)}%` : "";
-          infoSpan.textContent = `${ev.decode_tps.toFixed(2)} tok/s${mtpMeta} · TTFT ${(ev.ttft_ms/1000).toFixed(2)}s · ${ev.rss_gib.toFixed(2)} GiB RSS${fltPart} · Engram ${engPerTok.toFixed(2)} ms/tok · Stop: ${ev.stop_reason}`;
+          infoSpan.textContent = `${ev.decode_tps.toFixed(2)} tok/s${mtpMeta} · TTFT ${(ev.ttft_ms/1000).toFixed(2)}s · ${ev.rss_gib.toFixed(2)} GiB RSS${fltPart} · Engram ${engPerTok.toFixed(2)} ms/tok · stop: ${ev.stop_reason}`;
           aMeta.appendChild(infoSpan);
           aMeta.appendChild(saveBtn);
         } else if (ev.type === "error") {
-          aBubble.innerHTML = `<span style="color:var(--red);">Error: ${escapeHtml(ev.message)}</span>`;
+          aBubble.innerHTML = `<span style="color:var(--bad);">Error: ${escapeHtml(ev.message)}</span>`;
         }
       }
     }
   } catch (err) {
-    aBubble.innerHTML = `<span style="color:var(--red);">Connection error: ${escapeHtml(String(err))}</span>`;
+    aBubble.innerHTML = `<span style="color:var(--bad);">Connection error: ${escapeHtml(String(err))}</span>`;
   } finally {
     isGenerating = false;
     setStatus(`Ready · ${$("runTagInput").value.trim() || "v1.4.0"}`, false);
@@ -1220,15 +1278,15 @@ async function runCompact(focus = "", isAuto = false) {
     return false;
   }
   isGenerating = true;
-  setStatus(isAuto ? "Auto-compacting context..." : "Compacting context...", true);
+  setStatus(isAuto ? "Auto-compacting context…" : "Compacting context…", true);
 
   const chat = $("chatScroll");
   const cMsg = document.createElement("div");
   cMsg.className = "msg assistant";
   const cBubble = document.createElement("div");
   cBubble.className = "bubble";
-  cBubble.style.borderColor = "var(--amber)";
-  cBubble.innerHTML = `<span style="color:var(--amber);font-weight:600;">⚡ ${isAuto ? "Auto-Compacting" : "Compacting"} context (${currentCtxUsed.toLocaleString()} tok)…</span>`;
+  cBubble.style.borderColor = "var(--warn)";
+  cBubble.innerHTML = `<span style="color:var(--warn);font-weight:500;">⚡ ${isAuto ? "Auto-compacting" : "Compacting"} context (${currentCtxUsed.toLocaleString()} tok)…</span>`;
   cMsg.appendChild(cBubble);
   chat.appendChild(cMsg);
   chat.scrollTop = chat.scrollHeight;
@@ -1255,7 +1313,7 @@ async function runCompact(focus = "", isAuto = false) {
         const ev = JSON.parse(part.slice(6));
         if (ev.type === "compact_token") {
           summaryLive += ev.text;
-          cBubble.innerHTML = `<div style="color:var(--amber);font-weight:600;margin-bottom:6px;">⚡ ${isAuto ? "Auto-Compacting" : "Compacting"} context…</div><div style="font-size:12px;color:var(--muted);">${escapeHtml(summaryLive)}</div>`;
+          cBubble.innerHTML = `<div style="color:var(--warn);font-weight:500;margin-bottom:6px;">⚡ ${isAuto ? "Auto-compacting" : "Compacting"} context…</div><div style="font-size:12px;color:var(--muted);">${escapeHtml(summaryLive)}</div>`;
           chat.scrollTop = chat.scrollHeight;
         } else if (ev.type === "compact_done") {
           if (ev.skipped) {
@@ -1264,22 +1322,22 @@ async function runCompact(focus = "", isAuto = false) {
             const pctSaved = ev.ctx_before > 0 ? Math.max(0, (1 - ev.ctx_after / ev.ctx_before) * 100) : 0;
             updateCtxStatus(ev.ctx_after, ev.ctx_max || (serverInfo && serverInfo.engine.ctx));
             if (ev.rss_gib) updateMemoryBar(ev.rss_gib, null);
-            cBubble.style.borderColor = "var(--green)";
+            cBubble.style.borderColor = "var(--good)";
             cBubble.innerHTML =
-              `<div style="color:var(--green);font-weight:600;margin-bottom:4px;">⚡ Context Compacted${isAuto ? " (Auto)" : ""}: ${ev.ctx_before.toLocaleString()} → ${ev.ctx_after.toLocaleString()} tok (-${pctSaved.toFixed(0)}% in ${(ev.elapsed_ms / 1000).toFixed(1)}s)</div>` +
+              `<div style="color:var(--good);font-weight:500;margin-bottom:4px;">⚡ Context compacted${isAuto ? " (auto)" : ""}: ${ev.ctx_before.toLocaleString()} → ${ev.ctx_after.toLocaleString()} tok (−${pctSaved.toFixed(0)}% in ${(ev.elapsed_ms / 1000).toFixed(1)}s)</div>` +
               `<details style="font-size:12.5px;color:var(--muted);"><summary style="cursor:pointer;color:var(--accent);">Show compacted summary</summary><div style="margin-top:6px;white-space:pre-wrap;color:var(--text);">${escapeHtml(ev.summary)}</div></details>`;
             showToast(`Compacted: ${ev.ctx_before} → ${ev.ctx_after} tok`);
             ok = true;
           }
         } else if (ev.type === "error") {
-          cBubble.style.borderColor = "var(--red)";
-          cBubble.innerHTML = `<span style="color:var(--red);">Compact error: ${escapeHtml(ev.message)}</span>`;
+          cBubble.style.borderColor = "var(--bad)";
+          cBubble.innerHTML = `<span style="color:var(--bad);">Compact error: ${escapeHtml(ev.message)}</span>`;
         }
       }
     }
   } catch (err) {
-    cBubble.style.borderColor = "var(--red)";
-    cBubble.innerHTML = `<span style="color:var(--red);">Compact connection error: ${escapeHtml(String(err))}</span>`;
+    cBubble.style.borderColor = "var(--bad)";
+    cBubble.innerHTML = `<span style="color:var(--bad);">Compact connection error: ${escapeHtml(String(err))}</span>`;
   } finally {
     isGenerating = false;
     setStatus(`Ready · ${$("runTagInput").value.trim() || "v1.4.0"}`, false);
@@ -1293,8 +1351,8 @@ const SLASH_COMMANDS = [
   { cmd: "ctx",     arg: "<4k|8k|16k|32k>",       ico: "⊞",  needsArg: true,  desc: "Switch max context window size (reloads engine cleanly)." },
   { cmd: "mtp",     arg: "<auto|1|2|3|off>",      ico: "⏩", needsArg: true,  desc: "Switch native blk.40 MTP speculative decoding mode." },
   { cmd: "think",   arg: "",                      ico: "🧠", needsArg: false, desc: "Enable <think> reasoning block for subsequent replies." },
-  { cmd: "nothink", arg: "",                      ico: "⚡", needsArg: false, desc: "Switch to fast direct answers (disable <think> block)." },
-  { cmd: "bench",   arg: "<neon|code|logic|facts>", ico: "📊", needsArg: true, desc: "Run one of the 4 standardized bare-metal benchmarks." }
+  { cmd: "nothink", arg: "",                      ico: "✕",  needsArg: false, desc: "Switch to fast direct answers (disable <think> block)." },
+  { cmd: "bench",   arg: "<neon|code|logic|facts>", ico: "📊", needsArg: true,  desc: "Run one of the 4 standardized bare-metal benchmarks." }
 ];
 let slashMatches = [];
 let slashIndex = 0;
@@ -1322,7 +1380,7 @@ function renderSlashMenu(query) {
       `<span class="si-desc">${escapeHtml(c.desc)}</span>` +
     `</div>`
   ).join("") +
-  `<div class="slash-hint"><span>↑↓ navigate · Enter/Tab select · Esc close</span><span>Slash Commands</span></div>`;
+  `<div class="slash-hint"><span>↑↓ navigate · Enter/Tab select · Esc close</span><span>Slash commands</span></div>`;
   menu.classList.add("open");
 
   menu.querySelectorAll(".slash-item").forEach(el => {
@@ -1371,7 +1429,7 @@ async function handleSlashCommand(txt) {
   }
   if (cmd === "nothink") {
     $("chkNoThink").checked = true;
-    showToast("Direct Answer mode enabled (No-Think)");
+    showToast("Direct answer mode enabled (no-think)");
     return true;
   }
   if (cmd === "ctx") {
@@ -1402,19 +1460,6 @@ async function handleSlashCommand(txt) {
   showToast(`Unknown command: /${cmd}`);
   return true;
 }
-
-$("promptInput").addEventListener("input", () => {
-  const val = $("promptInput").value;
-  const m = val.match(/^\s*\/([a-z0-9_-]*)$/i);
-  if (m) {
-    renderSlashMenu(m[1]);
-  } else {
-    hideSlashMenu();
-  }
-});
-$("promptInput").addEventListener("blur", () => {
-  setTimeout(hideSlashMenu, 120);
-});
 
 $("btnSend").onclick = async () => {
   const txt = $("promptInput").value.trim();
@@ -1481,6 +1526,18 @@ $("promptInput").addEventListener("keydown", (e) => {
     $("btnSend").click();
   }
 });
+$("promptInput").addEventListener("input", () => {
+  const val = $("promptInput").value;
+  const m = val.match(/^\s*\/([a-z0-9_-]*)$/i);
+  if (m) {
+    renderSlashMenu(m[1]);
+  } else {
+    hideSlashMenu();
+  }
+});
+$("promptInput").addEventListener("blur", () => {
+  setTimeout(hideSlashMenu, 120);
+});
 $("btnStop").onclick = async () => {
   await fetch("/api/stop", { method: "POST" });
   showToast("Stop signal sent");
@@ -1488,7 +1545,7 @@ $("btnStop").onclick = async () => {
 $("btnReset").onclick = async () => {
   if (isGenerating) return;
   await fetch("/api/reset", { method: "POST" });
-  $("chatScroll").innerHTML = `<div class="empty-state" id="emptyState">Context &amp; DeltaNet/KV cache reset. Ready for the next run!</div>`;
+  $("chatScroll").innerHTML = `<div class="empty-state" id="emptyState"><strong>Context reset.</strong><br>DeltaNet/KV cache cleared. Ready for the next run.</div>`;
   updateCtxStatus(0, serverInfo ? serverInfo.engine.ctx : 8192);
   showToast("Context reset");
 };
@@ -1512,7 +1569,7 @@ document.querySelectorAll(".preset-btn").forEach(btn => {
 $("btnCopyMd").onclick = () => {
   if (!latestRun) return;
   navigator.clipboard.writeText(buildMarkdownReport(latestRun));
-  showToast("Markdown report copied to clipboard!");
+  showToast("Markdown report copied");
 };
 $("btnDownloadPng").onclick = () => {
   if (!latestRun) return;
@@ -1549,7 +1606,7 @@ async function reconfigureEngine(nextPin, nextExpGb, nextDecT, nextPfT, nextMtpD
   $("selThreads").disabled = true;
   $("selMtp").disabled = true;
   $("selCtx").disabled = true;
-  setStatus(`Reloading (${nextTag})...`, true);
+  setStatus(`Reloading (${nextTag})…`, true);
   try {
     const res = await fetch("/api/engine/reconfigure", {
       method: "POST",
@@ -1561,8 +1618,8 @@ async function reconfigureEngine(nextPin, nextExpGb, nextDecT, nextPfT, nextMtpD
       const eng = serverInfo.engine;
       const totPin = ((eng.pinned_gib || 0) + (eng.pinned_exp_gib || 0)).toFixed(2);
       const thrDesc = describeThreads(eng.threads, eng.prefill_threads, serverInfo.hardware);
-      const mtpTxt = eng.mtp_enabled ? (eng.mtp_drafts === "auto" ? " · MTP Auto (1D↔3D)" : ` · MTP ${eng.mtp_drafts}D`) : " · MTP OFF";
-      $("chatScroll").innerHTML = `<div class="empty-state" id="emptyState">Engine reloaded (<strong>${escapeHtml(nextTag)}</strong> · ${escapeHtml(thrDesc)} · ${totPin} GiB pinned${mtpTxt} · Ctx ${Math.round((eng.ctx || 8192) / 1024)}K). Ready to benchmark!</div>`;
+      const mtpTxt = eng.mtp_enabled ? (eng.mtp_drafts === "auto" ? " · MTP Auto (1D↔3D)" : ` · MTP ${eng.mtp_drafts}D`) : " · MTP off";
+      $("chatScroll").innerHTML = `<div class="empty-state" id="emptyState"><strong>Engine reloaded.</strong><br>${escapeHtml(nextTag)} · ${escapeHtml(thrDesc)} · ${totPin} GiB pinned${mtpTxt} · Ctx ${Math.round((eng.ctx || 8192) / 1024)}K. Ready to benchmark.</div>`;
       showToast(`Reloaded: ${thrDesc}${mtpTxt} · Ctx ${Math.round((eng.ctx || 8192) / 1024)}K`);
     } else {
       const err = await res.json();
