@@ -178,6 +178,7 @@ static int bind_tensor(
     out->dtype = (q4_dtype_t)e->dtype;
     memcpy(out->dims, e->dims, sizeof(out->dims));
     out->expert_stride = e->expert_stride;
+    out->slice_bytes   = e->slice_bytes ? e->slice_bytes : e->expert_stride;
     out->file_offset   = e->offset;
 
     if (allow_pin && pin && pin->pin_buf && e->nbytes > 0) {
@@ -232,7 +233,14 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
 
     const q4bin_header_t *hdr = (const q4bin_header_t *)base;
     if (hdr->magic != Q4BIN_MAGIC || hdr->version != Q4BIN_VERSION) {
-        fprintf(stderr, "q4_model_load: bad magic/version 0x%08x v%u\n", hdr->magic, hdr->version);
+        if (hdr->magic == Q4BIN_MAGIC && hdr->version == 1U) {
+            fprintf(stderr, "q4_model_load: legacy q4bin v1 detected (%s).\n"
+                            "  Upgrade locally in ~20s (no download) with:\n"
+                            "    python3 tools/pack_q4bin.py --upgrade-v2 --out-dir weights\n", q4bin_path);
+        } else {
+            fprintf(stderr, "q4_model_load: bad magic/version 0x%08x v%u (expected v%u)\n",
+                    hdr->magic, hdr->version, Q4BIN_VERSION);
+        }
         munmap(base, fsize);
         close(fd);
         return NULL;
@@ -298,7 +306,7 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
             unsigned il_u = (unsigned)atoi(e->name + 4);
             if (il_u < m->hp.n_layers) {
                 layer_exp_bytes[il_u]  += align128((size_t)e->nbytes);
-                layer_slot_bytes[il_u] += align128((size_t)e->expert_stride);
+                layer_slot_bytes[il_u] += align128((size_t)(e->slice_bytes ? e->slice_bytes : e->expert_stride));
             }
         }
     }
@@ -341,7 +349,7 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
             if (is_exp && n_pin_exp_layers > 0 && strncmp(e->name, "blk.", 4) == 0) {
                 if (atoi(e->name + 4) < n_pin_exp_layers) will_pin_exp = 1;
             }
-            if (m->expert_madv_random && !will_pin_exp) {
+            if (m->expert_madv_random && !will_pin_exp && e->nbytes > 0) {
                 madvise_interior(b, e->offset, e->nbytes, page_size, MADV_RANDOM);
             }
         } else {
@@ -473,9 +481,15 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
         snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_exps.weight", il);
         err |= bind_tensor(b, dir, nt, tname, &L->ffn_gate_exps, 1, pin_e, &exp_pin_ctx);
         snprintf(tname, sizeof(tname), "blk.%u.ffn_up_exps.weight", il);
-        err |= bind_tensor(b, dir, nt, tname, &L->ffn_up_exps,   1, pin_e, &exp_pin_ctx);
+        err |= bind_tensor(b, dir, nt, tname, &L->ffn_up_exps,   1, 0,     &exp_pin_ctx);
         snprintf(tname, sizeof(tname), "blk.%u.ffn_down_exps.weight", il);
-        err |= bind_tensor(b, dir, nt, tname, &L->ffn_down_exps, 1, pin_e, &exp_pin_ctx);
+        err |= bind_tensor(b, dir, nt, tname, &L->ffn_down_exps, 1, 0,     &exp_pin_ctx);
+        if (pin_e && !err && L->ffn_gate_exps.data != (const void *)(b + L->ffn_gate_exps.file_offset)) {
+            /* v2 interleaved experts: gate_exps pinned the entire contiguous [gate|up|down] region */
+            const uint8_t *gbase = (const uint8_t *)L->ffn_gate_exps.data;
+            L->ffn_up_exps.data   = gbase + (L->ffn_up_exps.file_offset   - L->ffn_gate_exps.file_offset);
+            L->ffn_down_exps.data = gbase + (L->ffn_down_exps.file_offset - L->ffn_gate_exps.file_offset);
+        }
         BIND_L(ffn_gate_inp_shexp, "ffn_gate_inp_shexp.weight", 1, 1);
         BIND_L(ffn_gate_shexp,     "ffn_gate_shexp.weight",     1, 1);
         BIND_L(ffn_up_shexp,       "ffn_up_shexp.weight",       1, 1);
@@ -492,9 +506,9 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
             ec->used       = 0;
             ec->clock_hand = 0;
             ec->access_tick = 0;
-            ec->off_up     = align128((size_t)L->ffn_gate_exps.expert_stride);
-            ec->off_down   = ec->off_up + align128((size_t)L->ffn_up_exps.expert_stride);
-            ec->slot_bytes = ec->off_down + align128((size_t)L->ffn_down_exps.expert_stride);
+            ec->off_up     = (size_t)(L->ffn_up_exps.file_offset   - L->ffn_gate_exps.file_offset);
+            ec->off_down   = (size_t)(L->ffn_down_exps.file_offset - L->ffn_gate_exps.file_offset);
+            ec->slot_bytes = align128(ec->off_down + (size_t)L->ffn_down_exps.slice_bytes);
             ec->pool       = cur_pool;
             ec->mmap_base  = (const uint8_t *)m->mmap_base;
             cur_pool      += (size_t)ec->capacity * ec->slot_bytes;
@@ -509,6 +523,8 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
         /* Keep F_NOCACHE fd open for thread-safe parallel pread() promotions into RAM cache! */
         m->nocache_fd = nocache_fd;
         nocache_fd = -1;
+        /* Frequency-gated Fill-Once: skip 1-hit wonders so multi-domain hot experts get the RAM slots */
+        m->exp_cache_min_hits = (m->hp.n_experts >= 64) ? 3 : 1;
     }
     if (nocache_fd >= 0) close(nocache_fd);
     if (m->pin_non_experts) m->pinned_bytes = pin_ctx.pin_used;
@@ -541,6 +557,7 @@ q4_model_t *q4_model_load_ex(const char *q4bin_path, const char *engram_path, in
 
     m->ple_conv_hist_len = (int)((hp->ple_conv_kernel - 1) * hp->ple_ngram_size);
     m->ple_conv_hist     = (float *)aligned_calloc((size_t)m->ple_conv_hist_len * hc_dim, sizeof(float));
+    m->cached_toks       = (int32_t *)aligned_calloc((size_t)m->max_ctx, sizeof(int32_t));
 
     /* Precompute partial RoPE cos/sin tables (+4 extra slots for MTP rope_offset) */
     const int half_rope = (int)(hp->rope_dim / 2);
@@ -627,14 +644,32 @@ void q4_model_reset(q4_model_t *m) {
     m->pos = 0;
     m->prev_tok1 = -1;
     m->prev_tok2 = -1;
+    m->prefix_cache.valid = 0; /* full reset invalidates append-only KV backing */
     if (m->mtp) {
         m->mtp->pos = 0;
         m->mtp->has_prev_h = 0;
+        m->mtp->n_extra_vocab = 0;
+        m->mtp->draft_vocab_active = m->mtp->draft_vocab_limit;
+        q4_mtp_track_token(m, (int32_t)m->hp.eos_token_id);
+        q4_mtp_track_token(m, (int32_t)m->hp.eot_token_id);
+        if (m->hp.vocab_size > 248070) {
+            q4_mtp_track_token(m, 248068); /* <think> */
+            q4_mtp_track_token(m, 248069); /* </think> */
+        }
     }
 }
 
 void q4_model_free(q4_model_t *m) {
     if (!m) return;
+    q4_prefix_clear(m);
+    for (uint32_t il = 0; il < m->hp.n_layers; il++) {
+        free(m->prefix_cache.state.ssm_state[il]);
+        free(m->prefix_cache.state.ssm_conv_hist[il]);
+    }
+    free(m->prefix_cache.state.ple_conv_hist);
+    free(m->prefix_cache.tokens);
+    free(m->prefix_cache.mtp_prev_h);
+    free(m->cached_toks);
     q4_mtp_free(m);
     int nt_pool = m->pool ? q4_pool_max_threads(m->pool) : 0;
     for (int t = 0; t < nt_pool; t++) {
@@ -1247,51 +1282,38 @@ static void run_qsa_attention(q4_model_t *m, const q4_layer_t *L, int il) {
     run_qsa_attention_ex(m, L, &cache, m->pos, 0);
 }
 
-/* Dynamic Per-Layer Hot-Expert Cache helpers (called ONLY on Main Thread before/after pool_run!) */
+/* Dynamic Per-Layer Hot-Expert Cache helpers (q4bin v2: 1 contiguous 16KB-aligned region per expert!) */
 static inline void prefetch_expert_mmap(const q4_model_t *m, const q4_layer_t *L, int e) {
     if (!m->expert_prefetch || L->exps_pinned) return;
     const size_t pm = m->page_size - 1U;
-    const q4_tensor_t *ts[3] = { &L->ffn_gate_exps, &L->ffn_up_exps, &L->ffn_down_exps };
-    for (int j = 0; j < 3; j++) {
-        uintptr_t a0 = (uintptr_t)((const uint8_t *)ts[j]->data + (size_t)e * ts[j]->expert_stride);
-        uintptr_t a1 = a0 + (size_t)ts[j]->expert_stride;
-        uintptr_t p0 = a0 & ~pm;
-        uintptr_t p1 = (a1 + pm) & ~pm;
-        madvise((void *)p0, (size_t)(p1 - p0), MADV_WILLNEED);
-    }
+    const size_t stride = (size_t)L->ffn_gate_exps.expert_stride;
+    uintptr_t a0 = (uintptr_t)((const uint8_t *)L->ffn_gate_exps.data + (size_t)e * stride);
+    uintptr_t a1 = a0 + stride;
+    uintptr_t p0 = a0 & ~pm;
+    uintptr_t p1 = (a1 + pm) & ~pm;
+    madvise((void *)p0, (size_t)(p1 - p0), MADV_WILLNEED);
 }
 
-/* Thread-safe parallel fill of a single expert's (gate, up, down) into its RAM cache slot:
- * Copies directly from mmap (8 us RAM hit if already in macOS page cache, avoiding F_NOCACHE
- * physical SSD reads!) and releases interior mmap pages via MADV_DONTNEED to prevent double-caching. */
+/* Thread-safe parallel fill of a single expert's contiguous [gate|up|down] into its RAM cache slot:
+ * q4bin v2 reduces this from 3 random seeks + 3 memcpy + 3 madvise to ONE contiguous DMA read,
+ * ONE memcpy, and ONE page-exact MADV_DONTNEED releasing 100% of clean mmap pages! */
 static inline void exp_cache_fill_slot(const q4_model_t *m, const q4_layer_t *L, int e, int slot) {
     const q4_exp_cache_t *ec = &L->exp_cache;
-    uint8_t *dst_g = ec->pool + (size_t)slot * ec->slot_bytes;
-    uint8_t *dst_u = dst_g + ec->off_up;
-    uint8_t *dst_d = dst_g + ec->off_down;
-
-    const size_t sg = (size_t)L->ffn_gate_exps.expert_stride;
-    const size_t su = (size_t)L->ffn_up_exps.expert_stride;
-    const size_t sd = (size_t)L->ffn_down_exps.expert_stride;
+    uint8_t *dst = ec->pool + (size_t)slot * ec->slot_bytes;
+    const size_t stride = (size_t)L->ffn_gate_exps.expert_stride;
 
     prefetch_expert_mmap(m, L, e);
+    memcpy(dst, (const uint8_t *)L->ffn_gate_exps.data + (size_t)e * stride, ec->slot_bytes);
 
-    memcpy(dst_g, (const uint8_t *)L->ffn_gate_exps.data + (size_t)e * sg, sg);
-    memcpy(dst_u, (const uint8_t *)L->ffn_up_exps.data   + (size_t)e * su, su);
-    memcpy(dst_d, (const uint8_t *)L->ffn_down_exps.data + (size_t)e * sd, sd);
-
-    /* Drop clean interior mmap pages so this expert is never double-cached in RAM */
+    /* Release 100% of this expert's 16KB-aligned mmap pages (0 double-caching, 0 neighbor spillover!) */
     const uint8_t *base = ec->mmap_base ? ec->mmap_base : (const uint8_t *)m->mmap_base;
-    madvise_interior(base, L->ffn_gate_exps.file_offset + (uint64_t)e * sg, sg, m->page_size, MADV_DONTNEED);
-    madvise_interior(base, L->ffn_up_exps.file_offset   + (uint64_t)e * su, su, m->page_size, MADV_DONTNEED);
-    madvise_interior(base, L->ffn_down_exps.file_offset + (uint64_t)e * sd, sd, m->page_size, MADV_DONTNEED);
+    madvise_interior(base, L->ffn_gate_exps.file_offset + (uint64_t)e * stride, stride, m->page_size, MADV_DONTNEED);
 }
 
-/* Fill-Once Cross-Layer Hot-Expert Pinning on Main Thread:
- * Admits the first `capacity` (e.g. 60/layer) hottest experts across all 40 layers into
- * anonymous RAM (releasing their mmap pages once via MADV_DONTNEED) and NEVER evicts them,
- * so macOS's ~3.5 GiB L2 mmap page cache is never thrashed by repeated MADV_DONTNEED! */
-static int exp_cache_acquire(q4_exp_cache_t *ec, int e, int weight, int *needs_fill) {
+/* Frequency-Gated Fill-Once Cross-Layer Hot-Expert Pinning on Main Thread:
+ * Only admits experts once hits[e] >= min_hits (skipping one-off warmup experts!) until
+ * `capacity` (e.g. 60/layer) slots are filled, then NEVER evicts (0 L2 page-cache thrash!). */
+static int exp_cache_acquire(q4_exp_cache_t *ec, int e, int weight, int min_hits, int *needs_fill) {
     *needs_fill = 0;
     if (ec->capacity <= 0 || e < 0 || e >= 256) return -1;
 
@@ -1303,8 +1325,8 @@ static int exp_cache_acquire(q4_exp_cache_t *ec, int e, int weight, int *needs_f
         return s;
     }
 
-    /* Admit into an empty slot until the per-layer hot budget is full */
-    if (ec->used < ec->capacity) {
+    /* Admit into an empty slot only once this expert has proven recurring frequency */
+    if (ec->used < ec->capacity && (int)ec->hits[e] >= min_hits) {
         s = ec->used++;
         ec->exp_to_slot[e] = (int16_t)s;
         ec->slot_to_exp[s] = (int16_t)e;
@@ -1312,7 +1334,7 @@ static int exp_cache_acquire(q4_exp_cache_t *ec, int e, int weight, int *needs_f
         return s;
     }
 
-    /* Once full, leave remaining cold experts to macOS's L2 mmap page cache (0 eviction thrash!) */
+    /* Leave cold / one-off experts to macOS's L2 mmap page cache (0 eviction thrash!) */
     return -1;
 }
 
@@ -1451,10 +1473,11 @@ static void run_moe_ffn(q4_model_t *m, q4_layer_t *L) {
             int s = L->exp_cache.exp_to_slot[mctx.exp_ids[k]];
             if (s >= 0) L->exp_cache.slot_pinned[s] = 1;
         }
-        /* Pass 2: lookup / CLOCK-LFU admit */
+        /* Pass 2: lookup / frequency-gated fill-once admit */
+        int mh = (m->exp_cache_min_hits > 0) ? m->exp_cache_min_hits : 1;
         for (int k = 0; k < n_used; k++) {
             int fill = 0;
-            int s = exp_cache_acquire(&L->exp_cache, mctx.exp_ids[k], 1, &fill);
+            int s = exp_cache_acquire(&L->exp_cache, mctx.exp_ids[k], 1, mh, &fill);
             mctx.exp_slot[k] = (int16_t)s;
             mctx.exp_fill[k] = (uint8_t)fill;
             m->exp_cache_total++;
@@ -1567,6 +1590,7 @@ static float *forward_internal(q4_model_t *m, int32_t token_id, const float *pre
     }
 
     /* Update sequence tracking */
+    if (m->cached_toks && m->pos < m->max_ctx) m->cached_toks[m->pos] = token_id;
     m->prev_tok2 = m->prev_tok1;
     m->prev_tok1 = token_id;
     m->pos++;
@@ -2599,11 +2623,12 @@ static void run_moe_ffn_batch(q4_model_t *m, q4_layer_t *L, q4_batch_ws_t *ws, i
             int s = L->exp_cache.exp_to_slot[ws->active_exps[ai]];
             if (s >= 0) L->exp_cache.slot_pinned[s] = 1;
         }
+        int mh = (m->exp_cache_min_hits > 0) ? m->exp_cache_min_hits : 1;
         for (int ai = 0; ai < n_active; ai++) {
             int e = ws->active_exps[ai];
             int cnt = ws->bucket_cnt[e];
             int fill = 0;
-            int s = exp_cache_acquire(&L->exp_cache, e, cnt, &fill);
+            int s = exp_cache_acquire(&L->exp_cache, e, cnt, mh, &fill);
             ws->active_slot[ai] = (int16_t)s;
             ws->active_fill[ai] = (uint8_t)fill;
             m->exp_cache_total += (uint64_t)cnt;
@@ -2711,6 +2736,9 @@ static float *prefill_chunk(
     }
 
     /* 3. Advance sequence state */
+    if (m->cached_toks && m->pos + B <= m->max_ctx) {
+        memcpy(m->cached_toks + m->pos, tokens, (size_t)B * sizeof(int32_t));
+    }
     if (B >= 2) {
         m->prev_tok2 = tokens[B - 2];
         m->prev_tok1 = tokens[B - 1];
@@ -2730,12 +2758,31 @@ static float *prefill_chunk(
     return m->logits;
 }
 
-float *q4_prefill(q4_model_t *m, const int32_t *tokens, int n_tokens) {
+float *q4_prefill_ex(q4_model_t *m, const int32_t *tokens, int n_tokens, int compute_last_logits) {
     if (!m || !tokens || n_tokens <= 0) return NULL;
-    if (n_tokens == 1) return q4_forward_token(m, tokens[0], 1);
+    if (n_tokens == 1 && !m->mtp) return q4_forward_token(m, tokens[0], compute_last_logits);
     if (m->pos + n_tokens > m->max_ctx) {
         fprintf(stderr, "q4_prefill: context limit %d exceeded (%d + %d)!\n", m->max_ctx, m->pos, n_tokens);
         return NULL;
+    }
+
+    /* Auto-configure lossless draft vocab pruning for this prompt:
+     * If >15% of non-special prompt tokens fall outside draft_vocab_limit (e.g. CJK/Arabic/Cyrillic),
+     * automatically widen draft scan to full vocab; otherwise augment prefix with all rare prompt tokens! */
+    if (m->mtp && m->mtp->draft_vocab_limit > 0 && m->mtp->draft_vocab_limit < (int)m->hp.vocab_size) {
+        int lim = m->mtp->draft_vocab_limit;
+        int n_reg = 0, n_out = 0;
+        for (int i = 0; i < n_tokens; i++) {
+            int32_t t = tokens[i];
+            if (t >= 0 && t < 248000) {
+                n_reg++;
+                if (t >= lim) n_out++;
+            }
+            if (t >= lim) q4_mtp_track_token(m, t);
+        }
+        if (n_reg >= 6 && n_out * 100 > n_reg * 15) {
+            m->mtp->draft_vocab_active = (int)m->hp.vocab_size;
+        }
     }
 
     /* Batch-parallel deduplicated SSD fetch for all prompt tokens' Engram rows! */
@@ -2774,7 +2821,7 @@ float *q4_prefill(q4_model_t *m, const int32_t *tokens, int n_tokens) {
     for (int off = 0; off < n_tokens; off += chunk_max) {
         int B = n_tokens - off;
         if (B > chunk_max) B = chunk_max;
-        int is_last_chunk = (off + B == n_tokens);
+        int is_last_chunk = (compute_last_logits && (off + B == n_tokens));
         const float *ple_c = batch_ple ? (batch_ple + (size_t)off * H) : NULL;
         res = prefill_chunk(m, &ws, tokens + off, ple_c, B, is_last_chunk);
     }
@@ -2786,6 +2833,10 @@ float *q4_prefill(q4_model_t *m, const int32_t *tokens, int n_tokens) {
         q4_pool_set_active(m->pool, m->decode_threads);
     }
     return res;
+}
+
+float *q4_prefill(q4_model_t *m, const int32_t *tokens, int n_tokens) {
+    return q4_prefill_ex(m, tokens, n_tokens, 1);
 }
 
 /* ----------------------------------------------------------------------------
@@ -3064,7 +3115,14 @@ int q4_mtp_load(q4_model_t *m, const char *mtp_path, int max_drafts) {
 
     const q4bin_header_t *hdr = (const q4bin_header_t *)base;
     if (hdr->magic != Q4MTP_MAGIC || hdr->version != Q4MTP_VERSION) {
-        fprintf(stderr, "q4_mtp_load: bad magic/version 0x%08x v%u\n", hdr->magic, hdr->version);
+        if (hdr->magic == Q4MTP_MAGIC && hdr->version == 1U) {
+            fprintf(stderr, "q4_mtp_load: legacy q4mtp v1 detected (%s).\n"
+                            "  Upgrade locally in ~20s (no download) with:\n"
+                            "    python3 tools/pack_q4bin.py --upgrade-v2 --out-dir weights\n", mtp_path);
+        } else {
+            fprintf(stderr, "q4_mtp_load: bad magic/version 0x%08x v%u (expected v%u)\n",
+                    hdr->magic, hdr->version, Q4MTP_VERSION);
+        }
         munmap(base, fsize);
         close(fd);
         return -1;
@@ -3090,7 +3148,17 @@ int q4_mtp_load(q4_model_t *m, const char *mtp_path, int max_drafts) {
     mtp->max_drafts = max_drafts;
     mtp->eh_order    = 0; /* [enorm(e); hnorm(h)[c]] — verified 93.3% vs 0.0% on real weights */
     mtp->rope_offset = 1; /* token_{p+1} position alignment — verified on real weights */
+    mtp->draft_vocab_limit  = (m->hp.vocab_size >= 100000) ? 98304 : (int)m->hp.vocab_size;
+    mtp->draft_vocab_active = mtp->draft_vocab_limit;
+    mtp->n_extra_vocab      = 0;
+    mtp->adaptive           = 0;
     m->mtp = mtp;
+    q4_mtp_track_token(m, (int32_t)m->hp.eos_token_id);
+    q4_mtp_track_token(m, (int32_t)m->hp.eot_token_id);
+    if (m->hp.vocab_size > 248070) {
+        q4_mtp_track_token(m, 248068); /* <think> */
+        q4_mtp_track_token(m, 248069); /* </think> */
+    }
 
     const uint8_t *b = (const uint8_t *)base;
     const q4_tensor_entry_t *dir = (const q4_tensor_entry_t *)(b + hdr->dir_offset);
@@ -3104,9 +3172,9 @@ int q4_mtp_load(q4_model_t *m, const char *mtp_path, int max_drafts) {
     for (uint32_t i = 0; i < nt; i++) {
         const q4_tensor_entry_t *e = &dir[i];
         if (e->expert_stride > 0) {
-            one_slot_bytes += align128((size_t)e->expert_stride);
+            one_slot_bytes += align128((size_t)(e->slice_bytes ? e->slice_bytes : e->expert_stride));
             all_exp_bytes  += align128((size_t)e->nbytes);
-            if (m->expert_madv_random) {
+            if (m->expert_madv_random && e->nbytes > 0) {
                 madvise_interior(b, e->offset, e->nbytes, m->page_size, MADV_RANDOM);
             }
         } else {
@@ -3211,9 +3279,14 @@ int q4_mtp_load(q4_model_t *m, const char *mtp_path, int max_drafts) {
     snprintf(tname, sizeof(tname), "blk.%u.ffn_gate_exps.weight", mtp_il);
     err |= bind_tensor(b, dir, nt, tname, &L->ffn_gate_exps, 1, full_pin_exp, &exp_pin_ctx);
     snprintf(tname, sizeof(tname), "blk.%u.ffn_up_exps.weight", mtp_il);
-    err |= bind_tensor(b, dir, nt, tname, &L->ffn_up_exps,   1, full_pin_exp, &exp_pin_ctx);
+    err |= bind_tensor(b, dir, nt, tname, &L->ffn_up_exps,   1, 0,            &exp_pin_ctx);
     snprintf(tname, sizeof(tname), "blk.%u.ffn_down_exps.weight", mtp_il);
-    err |= bind_tensor(b, dir, nt, tname, &L->ffn_down_exps, 1, full_pin_exp, &exp_pin_ctx);
+    err |= bind_tensor(b, dir, nt, tname, &L->ffn_down_exps, 1, 0,            &exp_pin_ctx);
+    if (full_pin_exp && !err && L->ffn_gate_exps.data != (const void *)(b + L->ffn_gate_exps.file_offset)) {
+        const uint8_t *gbase = (const uint8_t *)L->ffn_gate_exps.data;
+        L->ffn_up_exps.data   = gbase + (L->ffn_up_exps.file_offset   - L->ffn_gate_exps.file_offset);
+        L->ffn_down_exps.data = gbase + (L->ffn_down_exps.file_offset - L->ffn_gate_exps.file_offset);
+    }
     BIND_M(ffn_gate_inp_shexp, "ffn_gate_inp_shexp.weight");
     BIND_M(ffn_gate_shexp,     "ffn_gate_shexp.weight");
     BIND_M(ffn_up_shexp,       "ffn_up_shexp.weight");
@@ -3230,9 +3303,9 @@ int q4_mtp_load(q4_model_t *m, const char *mtp_path, int max_drafts) {
         ec->used       = 0;
         ec->clock_hand = 0;
         ec->access_tick = 0;
-        ec->off_up     = align128((size_t)L->ffn_gate_exps.expert_stride);
-        ec->off_down   = ec->off_up + align128((size_t)L->ffn_up_exps.expert_stride);
-        ec->slot_bytes = ec->off_down + align128((size_t)L->ffn_down_exps.expert_stride);
+        ec->off_up     = (size_t)(L->ffn_up_exps.file_offset   - L->ffn_gate_exps.file_offset);
+        ec->off_down   = (size_t)(L->ffn_down_exps.file_offset - L->ffn_gate_exps.file_offset);
+        ec->slot_bytes = align128(ec->off_down + (size_t)L->ffn_down_exps.slice_bytes);
         ec->pool       = mtp->pinned_exp_buf;
         ec->mmap_base  = (const uint8_t *)mtp->mmap_base;
         for (int e = 0; e < 256; e++) {
@@ -3337,21 +3410,57 @@ static void mtp_build_eh_proj(q4_model_t *m, const float *h_in, int32_t tok_in, 
               mtp->eh_in, out_res_hc, hc, H, 2 * H, H, sc);
 }
 
+void q4_mtp_track_token(q4_model_t *m, int32_t tok) {
+    if (!m || !m->mtp) return;
+    q4_mtp_t *mtp = m->mtp;
+    if (tok < 0 || tok >= (int32_t)m->hp.vocab_size) return;
+    if (mtp->draft_vocab_limit <= 0 || tok < mtp->draft_vocab_limit) return;
+    if (mtp->n_extra_vocab >= 256) return;
+    for (int i = 0; i < mtp->n_extra_vocab; i++) {
+        if (mtp->extra_vocab_ids[i] == tok) return;
+    }
+    mtp->extra_vocab_ids[mtp->n_extra_vocab++] = tok;
+}
+
 static void mtp_compute_draft_logits(q4_model_t *m) {
     q4_mtp_t *mtp = m->mtp;
     const q4_hparams_t *hp = &m->hp;
     const int H      = (int)hp->hidden_size;
     const int hc_dim = (int)hp->hc_count * H;
+    const int V      = (int)hp->vocab_size;
 
     memcpy(m->res_hc, mtp->draft_h, (size_t)hc_dim * sizeof(float));
     run_hc_mix(m, &mtp->nextn_hc_head_norm, &mtp->nextn_hc_head_down, &mtp->nextn_hc_head_up, 0, m->cur, NULL);
 
     void *sc = q4_dtype_needs_q8k(m->output_weight.dtype) ? (void *)m->scratch_q8_k : (void *)m->scratch_q8_0;
+    const int V_scan = (mtp->draft_vocab_active > 0 && mtp->draft_vocab_active < V) ? mtp->draft_vocab_active : V;
     const int lm_t = (m->prefill_threads >= 7) ? 7 : m->prefill_threads;
-    const int switch_lm = (lm_t > m->decode_threads && q4_pool_nthreads(m->pool) == m->decode_threads && (int)hp->vocab_size >= 16384);
+    const int switch_lm = (lm_t > m->decode_threads && q4_pool_nthreads(m->pool) == m->decode_threads && V_scan >= 16384);
     if (switch_lm) q4_pool_set_active(m->pool, lm_t);
-    q4_matvec(m->pool, m->output_weight.dtype, m->output_weight.data, m->cur, mtp->draft_logits, (int)hp->vocab_size, H, sc);
+    q4_matvec(m->pool, m->output_weight.dtype, m->output_weight.data, m->cur, mtp->draft_logits, V_scan, H, sc);
     if (switch_lm) q4_pool_set_active(m->pool, m->decode_threads);
+
+    if (V_scan < V) {
+        /* Mask unscanned rare tail rows to -1e9f and score special + prompt/context extra rows (~0.002 ms) */
+        const float32x4_t vneg = vdupq_n_f32(-1e9f);
+        int i = V_scan;
+        for (; i + 3 < V; i += 4) vst1q_f32(mtp->draft_logits + i, vneg);
+        for (; i < V; i++) mtp->draft_logits[i] = -1e9f;
+
+        const size_t rb = q4_row_bytes(m->output_weight.dtype, (uint64_t)H);
+        const uint8_t *Wbase = (const uint8_t *)m->output_weight.data;
+        const q4_block_q8_0_t *x0 = q4_dtype_needs_q80(m->output_weight.dtype) ? m->scratch_q8_0 : NULL;
+        const q4_block_q8_k_t *xk = q4_dtype_needs_q8k(m->output_weight.dtype) ? m->scratch_q8_k : NULL;
+        for (int e = 0; e < mtp->n_extra_vocab; e++) {
+            int32_t id = mtp->extra_vocab_ids[e];
+            if (id >= V_scan && id < V) {
+                float val = -1e9f;
+                q4_matvec_prequant(NULL, m->output_weight.dtype, Wbase + (size_t)id * rb,
+                                   m->cur, x0, xk, &val, 1, H);
+                mtp->draft_logits[id] = val;
+            }
+        }
+    }
 }
 
 float *q4_mtp_forward_batch(q4_model_t *m, const float *h_in_batch, const int32_t *tok_in_batch, int B, int compute_last_logits) {
@@ -3513,6 +3622,9 @@ float *q4_verify_batch(q4_model_t *m, const int32_t *tokens, int B) {
     mtp->has_prev_h = 1;
 
     /* Advance trunk sequence state to post-batch position (rolled back only if a draft is rejected) */
+    if (m->cached_toks && m->pos + B <= m->max_ctx) {
+        memcpy(m->cached_toks + m->pos, tokens, (size_t)B * sizeof(int32_t));
+    }
     m->prev_tok2 = tokens[B - 2];
     m->prev_tok1 = tokens[B - 1];
     m->pos += B;
@@ -3573,4 +3685,192 @@ void q4_rollback_state(q4_model_t *m, int ckpt_idx, int new_pos, int32_t prev1, 
     m->pos       = new_pos;
     m->prev_tok1 = prev1;
     m->prev_tok2 = prev2;
+}
+
+/* ============================================================================
+ * Prefix Caching (DeltaNet + PLE ~63 MiB Snapshot + Append-Only KV Prefix Reuse)
+ * ============================================================================ */
+
+static void save_ssm_worker(int tid, int n_threads, void *arg) {
+    const q4_rollback_ctx_t *c = (const q4_rollback_ctx_t *)arg;
+    const q4_model_t *m = c->m;
+    q4_state_ckpt_t *ck = (q4_state_ckpt_t *)c->ckpt;
+    const int n_layers = (int)m->hp.n_layers;
+    for (int il = tid; il < n_layers; il += n_threads) {
+        if (m->layers[il].is_recurrent) {
+            memcpy(ck->ssm_state[il],     m->ssm_state[il],     c->ssm_bytes);
+            memcpy(ck->ssm_conv_hist[il], m->ssm_conv_hist[il], c->conv_bytes);
+            ck->ssm_conv_head[il] = m->ssm_conv_head[il];
+        }
+    }
+}
+
+void q4_prefix_clear(q4_model_t *m) {
+    if (!m) return;
+    m->prefix_cache.valid = 0;
+    m->prefix_cache.pos   = 0;
+}
+
+int q4_prefix_save(q4_model_t *m) {
+    if (!m || m->pos <= 0 || m->pos > m->max_ctx) return -1;
+    const q4_hparams_t *hp = &m->hp;
+    const size_t hc_dim   = (size_t)hp->hc_count * hp->hidden_size;
+    const size_t conv_dim = (size_t)hp->ssm_n_k_heads * hp->ssm_state_size * 2 +
+                            (size_t)hp->ssm_n_v_heads * hp->ssm_state_size;
+    const size_t ssm_elems  = (size_t)hp->ssm_n_v_heads * hp->ssm_state_size * hp->ssm_state_size;
+    const size_t conv_elems = (size_t)(hp->ssm_conv_kernel - 1) * conv_dim;
+
+    q4_prefix_cache_t *pc = &m->prefix_cache;
+    /* Lazily allocate ~63 MiB DeltaNet+PLE snapshot buffers only when prefix caching is used */
+    if (!pc->tokens) {
+        pc->tokens = (int32_t *)aligned_calloc((size_t)m->max_ctx, sizeof(int32_t));
+        if (!pc->tokens) return -1;
+    }
+    if (!pc->state.ple_conv_hist) {
+        pc->state.ple_conv_hist = (float *)aligned_calloc((size_t)m->ple_conv_hist_len * hc_dim, sizeof(float));
+        if (!pc->state.ple_conv_hist) return -1;
+    }
+    for (uint32_t il = 0; il < hp->n_layers; il++) {
+        if (m->layers[il].is_recurrent) {
+            if (!pc->state.ssm_state[il]) {
+                pc->state.ssm_state[il] = (float *)aligned_calloc(ssm_elems, sizeof(float));
+                if (!pc->state.ssm_state[il]) return -1;
+            }
+            if (!pc->state.ssm_conv_hist[il]) {
+                pc->state.ssm_conv_hist[il] = (float *)aligned_calloc(conv_elems, sizeof(float));
+                if (!pc->state.ssm_conv_hist[il]) return -1;
+            }
+        }
+    }
+    if (m->mtp && !pc->mtp_prev_h) {
+        pc->mtp_prev_h = (float *)aligned_calloc(hc_dim, sizeof(float));
+        if (!pc->mtp_prev_h) return -1;
+    }
+
+    /* Parallel multi-threaded copy across P-Cores (~2 ms for 63 MiB!) */
+    q4_rollback_ctx_t sctx = {
+        .m          = m,
+        .ckpt       = &pc->state,
+        .ssm_bytes  = ssm_elems * sizeof(float),
+        .conv_bytes = conv_elems * sizeof(float),
+    };
+    q4_pool_run(m->pool, save_ssm_worker, &sctx);
+
+    memcpy(pc->state.ple_conv_hist, m->ple_conv_hist, (size_t)m->ple_conv_hist_len * hc_dim * sizeof(float));
+    pc->state.ple_conv_head = m->ple_conv_head;
+
+    memcpy(pc->tokens, m->cached_toks, (size_t)m->pos * sizeof(int32_t));
+    pc->pos       = m->pos;
+    pc->prev_tok1 = m->prev_tok1;
+    pc->prev_tok2 = m->prev_tok2;
+
+    if (m->mtp) {
+        pc->mtp_pos        = m->mtp->pos;
+        pc->mtp_has_prev_h = m->mtp->has_prev_h;
+        if (m->mtp->has_prev_h && pc->mtp_prev_h) {
+            memcpy(pc->mtp_prev_h, m->mtp->prev_h, hc_dim * sizeof(float));
+        }
+    } else {
+        pc->mtp_pos        = 0;
+        pc->mtp_has_prev_h = 0;
+    }
+
+    pc->valid = 1;
+    return 0;
+}
+
+static int prefix_restore_internal(q4_model_t *m) {
+    q4_prefix_cache_t *pc = &m->prefix_cache;
+    if (!m || !pc->valid || pc->pos <= 0 || pc->pos > m->max_ctx) return -1;
+    const q4_hparams_t *hp = &m->hp;
+    const size_t hc_dim   = (size_t)hp->hc_count * hp->hidden_size;
+    const size_t conv_dim = (size_t)hp->ssm_n_k_heads * hp->ssm_state_size * 2 +
+                            (size_t)hp->ssm_n_v_heads * hp->ssm_state_size;
+
+    q4_rollback_ctx_t rctx = {
+        .m          = m,
+        .ckpt       = &pc->state,
+        .ssm_bytes  = (size_t)hp->ssm_n_v_heads * hp->ssm_state_size * hp->ssm_state_size * sizeof(float),
+        .conv_bytes = (size_t)(hp->ssm_conv_kernel - 1) * conv_dim * sizeof(float),
+    };
+    q4_pool_run(m->pool, rollback_ssm_worker, &rctx);
+
+    memcpy(m->ple_conv_hist, pc->state.ple_conv_hist, (size_t)m->ple_conv_hist_len * hc_dim * sizeof(float));
+    m->ple_conv_head = pc->state.ple_conv_head;
+
+    memcpy(m->cached_toks, pc->tokens, (size_t)pc->pos * sizeof(int32_t));
+    m->pos       = pc->pos;
+    m->prev_tok1 = pc->prev_tok1;
+    m->prev_tok2 = pc->prev_tok2;
+
+    if (m->mtp) {
+        m->mtp->pos        = pc->mtp_pos;
+        m->mtp->has_prev_h = pc->mtp_has_prev_h;
+        if (pc->mtp_has_prev_h && pc->mtp_prev_h) {
+            memcpy(m->mtp->prev_h, pc->mtp_prev_h, hc_dim * sizeof(float));
+        }
+    }
+    return 0;
+}
+
+float *q4_prefill_cached(
+    q4_model_t *m,
+    const int32_t *tokens,
+    int n_tokens,
+    int save_prefix_len,
+    int *out_cached_tokens) {
+    if (out_cached_tokens) *out_cached_tokens = 0;
+    if (!m || !tokens || n_tokens <= 0 || n_tokens > m->max_ctx) return NULL;
+
+    /* 1. Check exact continuation on LIVE KV/DeltaNet state (0 ms rewind!) */
+    int live_match = 0;
+    if (m->pos > 0 && m->pos < n_tokens && m->cached_toks) {
+        int ok = 1;
+        for (int i = 0; i < m->pos; i++) {
+            if (m->cached_toks[i] != tokens[i]) { ok = 0; break; }
+        }
+        if (ok) {
+            /* Verify MTP lockstep if MTP is active */
+            if (!m->mtp || (m->mtp->pos == m->pos - 1 && m->mtp->has_prev_h)) {
+                live_match = m->pos;
+            }
+        }
+    }
+
+    int start_pos = 0;
+    if (live_match > 0) {
+        start_pos = live_match;
+    } else {
+        /* 2. Check saved DeltaNet+PLE prefix snapshot (~2 ms parallel restore, append-only KV intact!) */
+        q4_prefix_cache_t *pc = &m->prefix_cache;
+        int snap_ok = 0;
+        if (pc->valid && pc->pos > 0 && pc->pos < n_tokens && pc->tokens) {
+            snap_ok = 1;
+            for (int i = 0; i < pc->pos; i++) {
+                if (pc->tokens[i] != tokens[i]) { snap_ok = 0; break; }
+            }
+            if (snap_ok && m->mtp && !(pc->mtp_pos == pc->pos - 1 && pc->mtp_has_prev_h)) {
+                snap_ok = 0;
+            }
+        }
+        if (snap_ok && prefix_restore_internal(m) == 0) {
+            start_pos = pc->pos;
+        } else {
+            /* 3. Cache miss: full reset and prefill from token 0 */
+            q4_model_reset(m);
+            start_pos = 0;
+        }
+    }
+
+    if (out_cached_tokens) *out_cached_tokens = start_pos;
+
+    /* If caller specified a shared prefix boundary (e.g. system prompt / repo context) beyond start_pos,
+     * prefill up to save_prefix_len without wasting lm_head logits, save snapshot, then prefill the rest! */
+    if (save_prefix_len > start_pos && save_prefix_len < n_tokens) {
+        q4_prefill_ex(m, tokens + start_pos, save_prefix_len - start_pos, 0);
+        q4_prefix_save(m);
+        start_pos = save_prefix_len;
+    }
+
+    return q4_prefill_ex(m, tokens + start_pos, n_tokens - start_pos, 1);
 }

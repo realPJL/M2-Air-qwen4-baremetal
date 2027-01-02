@@ -24,15 +24,16 @@ import urllib.request
 import urllib.error
 
 Q4BIN_MAGIC       = 0x4E423451  # "Q4BN"
-Q4BIN_VERSION     = 1
+Q4BIN_VERSION     = 2           # v2: contiguous 16KB-page-aligned [gate|up|down] experts
 Q4BIN_HEADER_SIZE = 4096
 Q4BIN_ALIGN       = 128
+Q4BIN_PAGE_ALIGN  = 16384       # Apple Silicon 16 KB VM page size (page-isolated experts)
 
 Q4ENG_MAGIC       = 0x47453451  # "Q4EG"
 Q4ENG_VERSION     = 1
 Q4ENG_HEADER_SIZE = 4096
 Q4MTP_MAGIC       = 0x544D3451  # "Q4MT"
-Q4MTP_VERSION     = 1
+Q4MTP_VERSION     = 2           # v2: contiguous 16KB-page-aligned [gate|up|down] experts
 QTOK_MAGIC        = 0x4B4F5451  # "QTOK"
 
 Q4_MAX_LAYERS     = 64
@@ -115,7 +116,7 @@ def pack_q4bin_header(n_tensors, tok_off, tok_sz, dir_off, dir_sz, data_off, fil
     assert len(hdr) <= Q4BIN_HEADER_SIZE, f"Header too big: {len(hdr)}"
     return hdr + b"\x00" * (Q4BIN_HEADER_SIZE - len(hdr))
 
-def pack_tensor_entry(name, dtype, dims, offset, nbytes, expert_stride=0):
+def pack_tensor_entry(name, dtype, dims, offset, nbytes, expert_stride=0, slice_bytes=0):
     nb = name.encode("utf-8")
     assert len(nb) < 56, f"Tensor name too long: {name}"
     name_padded = nb + b"\x00" * (56 - len(nb))
@@ -124,10 +125,117 @@ def pack_tensor_entry(name, dtype, dims, offset, nbytes, expert_stride=0):
         "<56sIIQQQQQQQQ",
         name_padded, dtype, len(dims),
         d4[0], d4[1], d4[2], d4[3],
-        offset, nbytes, expert_stride, 0
+        offset, nbytes, expert_stride, slice_bytes
     )
     assert len(entry) == 128
     return entry
+
+def assign_v2_offsets(tensors, data_offset):
+    """
+    Assign q4bin v2 offsets:
+      1. Hot non-expert tensors packed contiguously first (128B aligned, fast startup pread)
+      2. token_embd.weight next (128B aligned)
+      3. Per-layer 3D routed experts interleaved as 16KB-page-aligned [gate_e | up_e | down_e]
+         so every cold expert fetch is ONE sequential NVMe DMA read & ONE MADV_WILLNEED!
+    Mutates each tensor dict with dst_offset, dst_nbytes, raw_exp_bytes, expert_stride, slice_bytes.
+    Returns (dir_bytes, file_size).
+    """
+    hot_non_exp = []
+    cold_embd = []
+    exp_by_layer = {}
+
+    for t in tensors:
+        if len(t["dims"]) == 3 and t["name"].startswith("blk."):
+            il = int(t["name"].split(".")[1])
+            exp_by_layer.setdefault(il, []).append(t)
+        elif t["name"] == "token_embd.weight":
+            cold_embd.append(t)
+        else:
+            hot_non_exp.append(t)
+
+    cur_off = align_up(data_offset, Q4BIN_ALIGN)
+    for t in hot_non_exp + cold_embd:
+        cur_off = align_up(cur_off, Q4BIN_ALIGN)
+        t["dst_offset"] = cur_off
+        t["raw_exp_bytes"] = 0
+        t["expert_stride"] = 0
+        t["slice_bytes"] = 0
+        t["dst_nbytes"] = t["nbytes"]
+        cur_off += t["dst_nbytes"]
+
+    for il in sorted(exp_by_layer.keys()):
+        by_role = {}
+        for t in exp_by_layer[il]:
+            if t["name"].endswith(".ffn_gate_exps.weight"):
+                by_role["gate"] = t
+            elif t["name"].endswith(".ffn_up_exps.weight"):
+                by_role["up"] = t
+            elif t["name"].endswith(".ffn_down_exps.weight"):
+                by_role["down"] = t
+            else:
+                raise RuntimeError(f"Unexpected 3D expert tensor: {t['name']}")
+        tg, tu, td = by_role["gate"], by_role["up"], by_role["down"]
+        n_exp = tg["dims"][2]
+        assert tu["dims"][2] == n_exp and td["dims"][2] == n_exp
+
+        for t in (tg, tu, td):
+            row_b = (t["dims"][0] // t["blk_elems"]) * t["blk_bytes"]
+            raw_exp_b = row_b * t["dims"][1]
+            t["raw_exp_bytes"] = raw_exp_b
+            t["slice_bytes"] = align_up(raw_exp_b, Q4BIN_ALIGN)
+
+        sg, su, sd = tg["slice_bytes"], tu["slice_bytes"], td["slice_bytes"]
+        full_stride = align_up(sg + su + sd, Q4BIN_PAGE_ALIGN)
+        layer_base = align_up(cur_off, Q4BIN_PAGE_ALIGN)
+
+        tg["dst_offset"] = layer_base
+        tu["dst_offset"] = layer_base + sg
+        td["dst_offset"] = layer_base + sg + su
+
+        tg["expert_stride"] = full_stride
+        tu["expert_stride"] = full_stride
+        td["expert_stride"] = full_stride
+
+        tg["dst_nbytes"] = full_stride * n_exp
+        tu["dst_nbytes"] = 0
+        td["dst_nbytes"] = 0
+
+        cur_off = layer_base + full_stride * n_exp
+
+    dir_bytes = bytearray()
+    for t in tensors:
+        dir_bytes += pack_tensor_entry(
+            t["name"], t["q4_type"], t["dims"],
+            t["dst_offset"], t["dst_nbytes"], t["expert_stride"], t["slice_bytes"]
+        )
+    file_size = align_up(cur_off, Q4BIN_PAGE_ALIGN)
+    return bytes(dir_bytes), file_size
+
+def stream_write_tensor_v2(src, out_f, t, progress_cb):
+    """Stream a single tensor (possibly > max_chunk) directly into its v2 destination."""
+    if t["expert_stride"] > 0:
+        re = t["raw_exp_bytes"]
+        stride = t["expert_stride"]
+        n_exp = t["dims"][2]
+        buf = bytearray()
+        e_idx = 0
+        def write_cb(chunk):
+            nonlocal e_idx
+            buf.extend(chunk)
+            progress_cb(len(chunk))
+            while e_idx < n_exp and len(buf) >= re:
+                out_f.seek(t["dst_offset"] + e_idx * stride)
+                out_f.write(memoryview(buf)[:re])
+                del buf[:re]
+                e_idx += 1
+        src.stream_range(t["abs_offset"], t["nbytes"], write_cb)
+        assert e_idx == n_exp and len(buf) == 0
+    else:
+        out_f.seek(t["dst_offset"])
+        def write_cb(chunk):
+            out_f.write(chunk)
+            progress_cb(len(chunk))
+        src.stream_range(t["abs_offset"], t["nbytes"], write_cb)
 
 def pack_engram_header(dtype, row_dim, row_bytes, n_rows, data_offset, file_size):
     hdr = struct.pack(
@@ -482,32 +590,9 @@ def pack_trunk(src, out_path, state_path, skip_mtp=True, dry_run=False, max_rang
     dir_size = len(tensors) * 128
     data_offset = align_up(dir_offset + dir_size)
 
-    # Assign 128-byte aligned destination offsets for every tensor & expert slice
-    cur_off = data_offset
-    dir_bytes = bytearray()
-    for t in tensors:
-        cur_off = align_up(cur_off)
-        t["dst_offset"] = cur_off
-        if len(t["dims"]) == 3:
-            # 3D MoE expert tensor [ne0, ne1, n_experts]
-            row_b = (t["dims"][0] // t["blk_elems"]) * t["blk_bytes"]
-            raw_exp_b = row_b * t["dims"][1]
-            stride = align_up(raw_exp_b)
-            t["raw_exp_bytes"] = raw_exp_b
-            t["expert_stride"] = stride
-            t["dst_nbytes"] = stride * t["dims"][2]
-        else:
-            t["raw_exp_bytes"] = 0
-            t["expert_stride"] = 0
-            t["dst_nbytes"] = t["nbytes"]
-        dir_bytes += pack_tensor_entry(
-            t["name"], t["q4_type"], t["dims"],
-            t["dst_offset"], t["dst_nbytes"], t["expert_stride"]
-        )
-        cur_off += t["dst_nbytes"]
-
-    file_size = align_up(cur_off)
-    print(f"      Output {out_path}: {format_bytes(file_size)} ({file_size:,} bytes)")
+    # Assign q4bin v2 offsets (contiguous hot non-experts + 16KB-page-aligned [gate|up|down] experts)
+    dir_bytes, file_size = assign_v2_offsets(tensors, data_offset)
+    print(f"      Output {out_path} (q4bin v2): {format_bytes(file_size)} ({file_size:,} bytes)")
     if dry_run:
         return
 
@@ -561,32 +646,25 @@ def pack_trunk(src, out_path, state_path, skip_mtp=True, dry_run=False, max_rang
             r_len = r_end - r_start
 
             if len(grp) == 1 and grp[0]["nbytes"] > max_chunk:
-                # Stream single huge tensor directly to disk
                 t = grp[0]
-                assert t["expert_stride"] == t["raw_exp_bytes"] or t["expert_stride"] == 0, \
-                    "Unexpected unaligned expert slice on huge tensor"
-                out_f.seek(t["dst_offset"])
-                def write_cb(chunk):
+                def prog_cb(n):
                     nonlocal completed_bytes, session_bytes
-                    out_f.write(chunk)
-                    completed_bytes += len(chunk)
-                    session_bytes += len(chunk)
-                src.stream_range(r_start, r_len, write_cb)
+                    completed_bytes += n
+                    session_bytes += n
+                stream_write_tensor_v2(src, out_f, t, prog_cb)
             else:
-                # Read coalesced range (<= 64 MB) and scatter to aligned offsets
+                # Read coalesced range (<= 64 MB) and scatter into v2 layout
                 buf = bytearray()
                 src.stream_range(r_start, r_len, buf.extend)
                 for t in grp:
                     rel = t["abs_offset"] - r_start
                     payload = memoryview(buf)[rel:rel + t["nbytes"]]
-                    if t["expert_stride"] and t["expert_stride"] != t["raw_exp_bytes"]:
-                        # Pad each expert slice to 128 bytes
-                        pad_zeros = b"\x00" * (t["expert_stride"] - t["raw_exp_bytes"])
-                        out_f.seek(t["dst_offset"])
+                    if t["expert_stride"] > 0:
                         re = t["raw_exp_bytes"]
+                        stride = t["expert_stride"]
                         for e in range(t["dims"][2]):
+                            out_f.seek(t["dst_offset"] + e * stride)
                             out_f.write(payload[e * re:(e + 1) * re])
-                            out_f.write(pad_zeros)
                     else:
                         out_f.seek(t["dst_offset"])
                         out_f.write(payload)
@@ -706,30 +784,8 @@ def pack_mtp(src, out_path, state_path, dry_run=False, max_range_mb=64):
     dir_size = len(tensors) * 128
     data_offset = align_up(dir_offset + dir_size)
 
-    cur_off = data_offset
-    dir_bytes = bytearray()
-    for t in tensors:
-        cur_off = align_up(cur_off)
-        t["dst_offset"] = cur_off
-        if len(t["dims"]) == 3:
-            row_b = (t["dims"][0] // t["blk_elems"]) * t["blk_bytes"]
-            raw_exp_b = row_b * t["dims"][1]
-            stride = align_up(raw_exp_b)
-            t["raw_exp_bytes"] = raw_exp_b
-            t["expert_stride"] = stride
-            t["dst_nbytes"] = stride * t["dims"][2]
-        else:
-            t["raw_exp_bytes"] = 0
-            t["expert_stride"] = 0
-            t["dst_nbytes"] = t["nbytes"]
-        dir_bytes += pack_tensor_entry(
-            t["name"], t["q4_type"], t["dims"],
-            t["dst_offset"], t["dst_nbytes"], t["expert_stride"]
-        )
-        cur_off += t["dst_nbytes"]
-
-    file_size = align_up(cur_off)
-    print(f"      Output {out_path}: {format_bytes(file_size)} ({file_size:,} bytes)")
+    dir_bytes, file_size = assign_v2_offsets(tensors, data_offset)
+    print(f"      Output {out_path} (q4mtp v2): {format_bytes(file_size)} ({file_size:,} bytes)")
     if dry_run:
         return
 
@@ -779,27 +835,23 @@ def pack_mtp(src, out_path, state_path, dry_run=False, max_range_mb=64):
 
             if len(grp) == 1 and grp[0]["nbytes"] > max_chunk:
                 t = grp[0]
-                assert t["expert_stride"] == t["raw_exp_bytes"] or t["expert_stride"] == 0
-                out_f.seek(t["dst_offset"])
-                def write_cb(chunk):
+                def prog_cb(n):
                     nonlocal completed_bytes, session_bytes
-                    out_f.write(chunk)
-                    completed_bytes += len(chunk)
-                    session_bytes += len(chunk)
-                src.stream_range(r_start, r_len, write_cb)
+                    completed_bytes += n
+                    session_bytes += n
+                stream_write_tensor_v2(src, out_f, t, prog_cb)
             else:
                 buf = bytearray()
                 src.stream_range(r_start, r_len, buf.extend)
                 for t in grp:
                     rel = t["abs_offset"] - r_start
                     payload = memoryview(buf)[rel:rel + t["nbytes"]]
-                    if t["expert_stride"] and t["expert_stride"] != t["raw_exp_bytes"]:
-                        pad_zeros = b"\x00" * (t["expert_stride"] - t["raw_exp_bytes"])
-                        out_f.seek(t["dst_offset"])
+                    if t["expert_stride"] > 0:
                         re = t["raw_exp_bytes"]
+                        stride = t["expert_stride"]
                         for e in range(t["dims"][2]):
+                            out_f.seek(t["dst_offset"] + e * stride)
                             out_f.write(payload[e * re:(e + 1) * re])
-                            out_f.write(pad_zeros)
                     else:
                         out_f.seek(t["dst_offset"])
                         out_f.write(payload)
@@ -997,45 +1049,42 @@ def generate_synthetic(out_dir):
     dir_size = len(tensor_defs) * 128
     data_offset = align_up(dir_offset + dir_size)
 
-    cur_off = data_offset
-    dir_bytes = bytearray()
-    payloads = []
     q4_meta = {v[0]: (v[2], v[3]) for v in GGML_TO_Q4.values()}
+    synth_tensors = []
     for name, dt, dims in tensor_defs:
-        cur_off = align_up(cur_off)
         be, bb = q4_meta[dt]
-        if len(dims) == 3:
-            raw_exp = (dims[0] // be) * bb * dims[1]
-            stride = align_up(raw_exp)
-            data = bytearray()
-            for _ in range(dims[2]):
-                data += make_zeros_dtype(dt, dims[0] * dims[1])
-                data += b"\x00" * (stride - raw_exp)
-            nbytes = len(data)
-        else:
-            stride = 0
-            elems = 1
-            for d in dims:
-                elems *= d
-            if name.endswith(".ssm_a"):
-                data = make_f32(elems, -0.5)
-            elif "norm" in name:
-                data = make_f32(elems, 1.0)
-            else:
-                data = make_zeros_dtype(dt, elems)
-            nbytes = len(data)
-        dir_bytes += pack_tensor_entry(name, dt, dims, cur_off, nbytes, stride)
-        payloads.append((cur_off, data))
-        cur_off += nbytes
-
-    file_size = align_up(cur_off)
-    hdr = pack_q4bin_header(len(tensor_defs), tok_offset, len(tok_blob), dir_offset, dir_size, data_offset, file_size, hp)
+        elems = 1
+        for d in dims:
+            elems *= d
+        nbytes = (elems // be) * bb
+        synth_tensors.append({
+            "name": name, "q4_type": dt, "dims": dims,
+            "blk_elems": be, "blk_bytes": bb, "nbytes": nbytes,
+        })
+    dir_bytes, file_size = assign_v2_offsets(synth_tensors, data_offset)
+    hdr = pack_q4bin_header(len(synth_tensors), tok_offset, len(tok_blob), dir_offset, dir_size, data_offset, file_size, hp)
     with open(q4bin_path, "wb") as f:
         f.write(hdr)
         f.seek(tok_offset); f.write(tok_blob)
         f.seek(dir_offset); f.write(dir_bytes)
-        for off, data in payloads:
-            f.seek(off); f.write(data)
+        for t in synth_tensors:
+            name, dt, dims = t["name"], t["q4_type"], t["dims"]
+            if t["expert_stride"] > 0:
+                stride = t["expert_stride"]
+                for e in range(dims[2]):
+                    f.seek(t["dst_offset"] + e * stride)
+                    f.write(make_zeros_dtype(dt, dims[0] * dims[1]))
+            else:
+                elems = 1
+                for d in dims:
+                    elems *= d
+                if name.endswith(".ssm_a"):
+                    data = make_f32(elems, -0.5)
+                elif "norm" in name:
+                    data = make_f32(elems, 1.0)
+                else:
+                    data = make_zeros_dtype(dt, elems)
+                f.seek(t["dst_offset"]); f.write(data)
         f.seek(file_size - 1); f.write(b"\x00")
 
     # Build synthetic engram
@@ -1084,40 +1133,168 @@ def generate_synthetic(out_dir):
     mtp_dir_off = Q4BIN_HEADER_SIZE
     mtp_dir_sz = len(mtp_defs) * 128
     mtp_data_off = align_up(mtp_dir_off + mtp_dir_sz)
-    m_off = mtp_data_off
-    m_dir = bytearray()
-    m_payloads = []
+    mtp_tensors = []
     for name, dt, dims in mtp_defs:
-        m_off = align_up(m_off)
         be, bb = q4_meta[dt]
-        if len(dims) == 3:
-            raw_exp = (dims[0] // be) * bb * dims[1]
-            stride = align_up(raw_exp)
-            data = bytearray()
-            for _ in range(dims[2]):
-                data += make_zeros_dtype(dt, dims[0] * dims[1])
-                data += b"\x00" * (stride - raw_exp)
-            nbytes = len(data)
-        else:
-            stride = 0
-            elems = 1
-            for d in dims:
-                elems *= d
-            data = make_f32(elems, 1.0) if "norm" in name else make_zeros_dtype(dt, elems)
-            nbytes = len(data)
-        m_dir += pack_tensor_entry(name, dt, dims, m_off, nbytes, stride)
-        m_payloads.append((m_off, data))
-        m_off += nbytes
-    mtp_size = align_up(m_off)
-    m_hdr = pack_q4bin_header(len(mtp_defs), 0, 0, mtp_dir_off, mtp_dir_sz, mtp_data_off, mtp_size, hp, magic=Q4MTP_MAGIC, version=Q4MTP_VERSION)
+        elems = 1
+        for d in dims:
+            elems *= d
+        mtp_tensors.append({
+            "name": name, "q4_type": dt, "dims": dims,
+            "blk_elems": be, "blk_bytes": bb, "nbytes": (elems // be) * bb,
+        })
+    m_dir, mtp_size = assign_v2_offsets(mtp_tensors, mtp_data_off)
+    m_hdr = pack_q4bin_header(len(mtp_tensors), 0, 0, mtp_dir_off, mtp_dir_sz, mtp_data_off, mtp_size, hp, magic=Q4MTP_MAGIC, version=Q4MTP_VERSION)
     with open(mtp_path, "wb") as f:
         f.write(m_hdr)
         f.seek(mtp_dir_off); f.write(m_dir)
-        for off, data in m_payloads:
-            f.seek(off); f.write(data)
+        for t in mtp_tensors:
+            name, dt, dims = t["name"], t["q4_type"], t["dims"]
+            if t["expert_stride"] > 0:
+                stride = t["expert_stride"]
+                for e in range(dims[2]):
+                    f.seek(t["dst_offset"] + e * stride)
+                    f.write(make_zeros_dtype(dt, dims[0] * dims[1]))
+            else:
+                elems = 1
+                for d in dims:
+                    elems *= d
+                data = make_f32(elems, 1.0) if "norm" in name else make_zeros_dtype(dt, elems)
+                f.seek(t["dst_offset"]); f.write(data)
         f.seek(mtp_size - 1); f.write(b"\x00")
 
-    print(f"Generated synthetic model: {q4bin_path} ({format_bytes(file_size)}), {engram_path} ({format_bytes(eng_size)}), {mtp_path} ({format_bytes(mtp_size)})")
+    print(f"Generated synthetic v2 model: {q4bin_path} ({format_bytes(file_size)}), {engram_path} ({format_bytes(eng_size)}), {mtp_path} ({format_bytes(mtp_size)})")
+
+
+def upgrade_v1_to_v2(path):
+    """
+    Fast local offline upgrader: converts an existing v1 model.q4bin or model.mtp
+    to v2 (contiguous hot non-experts + 16KB-page-aligned interleaved [gate|up|down] experts)
+    in ~15-20s with ZERO network download! Uses atomic temp file + os.replace().
+    """
+    if not os.path.exists(path):
+        print(f"[upgrade-v2] Skipping missing file: {path}")
+        return
+    q4_meta = {v[0]: (v[2], v[3]) for v in GGML_TO_Q4.values()}
+    t0 = time.time()
+    with open(path, "rb") as src_f:
+        hdr_raw = bytearray(src_f.read(Q4BIN_HEADER_SIZE))
+        magic, ver, nt, res0, tok_off, tok_sz, dir_off, dir_sz, data_off, file_sz = struct.unpack_from("<IIIIQQQQQQ", hdr_raw, 0)
+        if magic not in (Q4BIN_MAGIC, Q4MTP_MAGIC):
+            raise RuntimeError(f"Unknown magic 0x{magic:08x} in {path}")
+        target_ver = Q4BIN_VERSION if magic == Q4BIN_MAGIC else Q4MTP_VERSION
+        if ver == target_ver:
+            print(f"[upgrade-v2] {path} is already v{ver} — nothing to do.")
+            return
+        if ver != 1:
+            raise RuntimeError(f"Unsupported version v{ver} in {path}")
+
+        print(f"[upgrade-v2] Converting {path} (v1 -> v{target_ver}, {format_bytes(file_sz)})...")
+        tok_blob = b""
+        if tok_sz > 0:
+            src_f.seek(tok_off)
+            tok_blob = src_f.read(tok_sz)
+
+        src_f.seek(dir_off)
+        tensors = []
+        for _ in range(nt):
+            raw = src_f.read(128)
+            name_b, dt, nd, d0, d1, d2, d3, off, nb, es, _ = struct.unpack("<56sIIQQQQQQQQ", raw)
+            name = name_b.split(b"\x00", 1)[0].decode("utf-8")
+            dims = [d0, d1, d2, d3][:nd]
+            be, bb = q4_meta[dt]
+            tensors.append({
+                "name": name, "q4_type": dt, "dims": dims,
+                "blk_elems": be, "blk_bytes": bb,
+                "src_offset": off, "nbytes": nb, "src_expert_stride": es,
+            })
+
+        new_dir_bytes, new_file_size = assign_v2_offsets(tensors, data_off)
+        struct.pack_into("<IIIQQQQQQ", hdr_raw, 4, target_ver, nt, res0, tok_off, tok_sz, dir_off, dir_sz, data_off, new_file_size)
+
+        tmp_path = path + ".v2.tmp"
+        with open(tmp_path, "wb") as out_f:
+            out_f.write(hdr_raw)
+            if tok_sz > 0:
+                out_f.seek(tok_off)
+                out_f.write(tok_blob)
+            out_f.seek(dir_off)
+            out_f.write(new_dir_bytes)
+
+            # 1. Copy all non-expert tensors sequentially
+            non_exp = [t for t in tensors if t["expert_stride"] == 0]
+            non_exp.sort(key=lambda t: t["dst_offset"])
+            written = 0
+            total_copy = sum(t["nbytes"] for t in tensors)
+            buf_sz = 16 * 1024 * 1024
+            for t in non_exp:
+                src_f.seek(t["src_offset"])
+                out_f.seek(t["dst_offset"])
+                rem = t["nbytes"]
+                while rem > 0:
+                    chunk = src_f.read(min(buf_sz, rem))
+                    out_f.write(chunk)
+                    rem -= len(chunk)
+                    written += len(chunk)
+
+            # 2. Interleave each layer's (gate, up, down) per expert sequentially!
+            exp_by_layer = {}
+            for t in tensors:
+                if t["expert_stride"] > 0:
+                    il = int(t["name"].split(".")[1])
+                    exp_by_layer.setdefault(il, []).append(t)
+
+            for il in sorted(exp_by_layer.keys()):
+                by_role = {}
+                for t in exp_by_layer[il]:
+                    if t["name"].endswith(".ffn_gate_exps.weight"):
+                        by_role["gate"] = t
+                    elif t["name"].endswith(".ffn_up_exps.weight"):
+                        by_role["up"] = t
+                    elif t["name"].endswith(".ffn_down_exps.weight"):
+                        by_role["down"] = t
+                tg, tu, td = by_role["gate"], by_role["up"], by_role["down"]
+                n_exp = tg["dims"][2]
+
+                # Read layer's 3 expert tensors (~210 MiB total) once into RAM, then write strictly sequentially!
+                src_f.seek(tg["src_offset"]); g_buf = src_f.read(tg["nbytes"])
+                src_f.seek(tu["src_offset"]); u_buf = src_f.read(tu["nbytes"])
+                src_f.seek(td["src_offset"]); d_buf = src_f.read(td["nbytes"])
+
+                sg_src, su_src, sd_src = tg["src_expert_stride"], tu["src_expert_stride"], td["src_expert_stride"]
+                sg_dst, su_dst, sd_dst = tg["slice_bytes"], tu["slice_bytes"], td["slice_bytes"]
+                full_stride = tg["expert_stride"]
+                pad_g = b"\x00" * (sg_dst - tg["raw_exp_bytes"])
+                pad_u = b"\x00" * (su_dst - tu["raw_exp_bytes"])
+                pad_d = b"\x00" * (sd_dst - td["raw_exp_bytes"])
+                pad_page = b"\x00" * (full_stride - (sg_dst + su_dst + sd_dst))
+
+                g_mv, u_mv, d_mv = memoryview(g_buf), memoryview(u_buf), memoryview(d_buf)
+                out_f.seek(tg["dst_offset"])
+                for e in range(n_exp):
+                    out_f.write(g_mv[e * sg_src : e * sg_src + tg["raw_exp_bytes"]])
+                    if pad_g: out_f.write(pad_g)
+                    out_f.write(u_mv[e * su_src : e * su_src + tu["raw_exp_bytes"]])
+                    if pad_u: out_f.write(pad_u)
+                    out_f.write(d_mv[e * sd_src : e * sd_src + td["raw_exp_bytes"]])
+                    if pad_d: out_f.write(pad_d)
+                    if pad_page: out_f.write(pad_page)
+
+                written += tg["nbytes"] + tu["nbytes"] + td["nbytes"]
+                del g_mv, u_mv, d_mv, g_buf, u_buf, d_buf
+                dt_s = max(time.time() - t0, 1e-3)
+                pct = 100.0 * written / max(total_copy, 1)
+                mbps = written / (1024 * 1024) / dt_s
+                sys.stdout.write(f"\r      Layer {il:2d}: {pct:5.1f}% | {mbps:6.1f} MiB/s  ")
+                sys.stdout.flush()
+
+            out_f.seek(new_file_size - 1)
+            out_f.write(b"\x00")
+            out_f.flush()
+
+    os.replace(tmp_path, path)
+    dt_s = time.time() - t0
+    print(f"\n[upgrade-v2] Upgraded {path} -> v{target_ver} ({format_bytes(new_file_size)}) in {dt_s:.1f}s!")
 
 
 def main():
@@ -1133,6 +1310,7 @@ def main():
     ap.add_argument("--with-mtp", action="store_true", help="Also pack model.mtp alongside trunk & engram")
     ap.add_argument("--dry-run", action="store_true", help="Inspect headers and print sizes without downloading")
     ap.add_argument("--synthetic", action="store_true", help="Generate tiny synthetic model for testing")
+    ap.add_argument("--upgrade-v2", action="store_true", help="Upgrade local v1 model.q4bin & model.mtp to v2 in-place (~20s, no download)")
     args = ap.parse_args()
 
     if args.synthetic:
@@ -1144,6 +1322,11 @@ def main():
     q4bin_path = os.path.join(args.out_dir, "model.q4bin")
     engram_path = os.path.join(args.out_dir, "model.engram")
     mtp_path = os.path.join(args.out_dir, "model.mtp")
+
+    if args.upgrade_v2:
+        upgrade_v1_to_v2(q4bin_path)
+        upgrade_v1_to_v2(mtp_path)
+        return
 
     base_url = f"https://huggingface.co/{args.repo}/resolve/main/{args.quant}/Qwen4-35B-A3B-{args.quant}"
 

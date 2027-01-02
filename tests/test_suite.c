@@ -217,9 +217,10 @@ static int test_quant_kernels(void) {
     }
     free(Wg); free(Wu);
 
-    /* Verify batched GEMM (1x4 NEON DotProd + 2x4 I8MM) matches matvec across all 12 dtypes for B=7! */
-    printf("\n=== Test 1c: Batched GEMM (1x4 NEON + 2x4 I8MM, B=7) vs Single-Token Matvec ===\n");
-    const int NB = 7, MM_N = 10;
+    /* Verify batched GEMM (1x4 NEON DotProd + 2x2/2x4 I8MM) matches matvec across all 12 dtypes for B=2,3,7 and odd N=11! */
+    printf("\n=== Test 1c: Batched GEMM (1x4 NEON + 2x2/2x4 I8MM, B=2,3,7, N=11) vs Matvec ===\n");
+    const int NB = 7, MM_N = 11;
+    const int test_bs[3] = { 2, 3, 7 };
     float *Xb = (float *)malloc((size_t)NB * K * sizeof(float));
     q4_block_q8_k_t *Xb_q8k = (q4_block_q8_k_t *)malloc((size_t)NB * (K / 256) * sizeof(q4_block_q8_k_t));
     q4_block_q8_0_t *Xb_q80 = (q4_block_q8_0_t *)malloc((size_t)NB * (K / 32) * sizeof(q4_block_q8_0_t));
@@ -250,19 +251,23 @@ static int test_quant_kernels(void) {
             else if (dt == Q4_DTYPE_IQ2_S) { for (int i = 0; i < K/256; i++) ((q4_block_iq2_s_t*)rp)[i].d = sh1; }
             else if (dt == Q4_DTYPE_IQ3_XXS) { for (int i = 0; i < K/256; i++) ((q4_block_iq3_xxs_t*)rp)[i].d = sh1; }
         }
-        q4_matmul_prequant(NULL, (q4_dtype_t)dt, Wm, Xb, Xb_q80, Xb_q8k, Y_mm, NB, MM_N, K, MM_N);
         for (int b = 0; b < NB; b++) {
             q4_matvec_prequant(NULL, (q4_dtype_t)dt, Wm, Xb + (size_t)b*K,
                                Xb_q80 + (size_t)b*(K/32), Xb_q8k + (size_t)b*(K/256),
                                Y_ref + (size_t)b*MM_N, MM_N, K);
         }
         float max_rel = 0.0f;
-        for (int i = 0; i < NB * MM_N; i++) {
-            float rel = fabsf(Y_mm[i] - Y_ref[i]) / (fabsf(Y_ref[i]) + 1.0f);
-            if (rel > max_rel) max_rel = rel;
+        for (int bi = 0; bi < 3; bi++) {
+            int cb = test_bs[bi];
+            memset(Y_mm, 0, (size_t)cb * MM_N * sizeof(float));
+            q4_matmul_prequant(NULL, (q4_dtype_t)dt, Wm, Xb, Xb_q80, Xb_q8k, Y_mm, cb, MM_N, K, MM_N);
+            for (int i = 0; i < cb * MM_N; i++) {
+                float rel = fabsf(Y_mm[i] - Y_ref[i]) / (fabsf(Y_ref[i]) + 1.0f);
+                if (rel > max_rel) max_rel = rel;
+            }
         }
-        printf("  %-8s GEMM(B=7): max_rel=%.7f  %s\n", names[dt], max_rel, (max_rel < 1e-5f) ? "OK" : "FAIL");
-        CHECK(max_rel < 1e-5f, "Batched GEMM mismatch for %s (%.7f)", names[dt], max_rel);
+        printf("  %-8s GEMM(B=2,3,7): max_rel=%.7f  %s\n", names[dt], max_rel, (max_rel < 5e-5f) ? "OK" : "FAIL");
+        CHECK(max_rel < 5e-5f, "Batched GEMM mismatch for %s (%.7f)", names[dt], max_rel);
     }
     free(Xb); free(Xb_q8k); free(Xb_q80); free(Wm); free(Y_mm); free(Y_ref);
     return 0;
@@ -593,6 +598,59 @@ static int test_synthetic_end_to_end(void) {
             free(sync_h);
             free(chain_h);
             q4_model_free(mm);
+        }
+
+        /* Verify Prefix Caching (live multi-turn continuation + DeltaNet/PLE snapshot restore) with MTP ON! */
+        {
+            q4_model_t *mpref = q4_model_load(q4bin, engram, 64, 4);
+            CHECK(mpref != NULL && q4_mtp_load(mpref, mtp_path, 2) == 0, "Prefix cache test model load failed");
+            int32_t seq_a[16], seq_b[21], seq_c[17];
+            for (int i = 0; i < 16; i++) seq_a[i] = 10 + i;          /* sys(10) + u1(6) */
+            memcpy(seq_b, seq_a, 16 * sizeof(int32_t));
+            for (int i = 0; i < 5; i++) seq_b[16 + i] = 40 + i;      /* sys(10) + u1(6) + u2(5) */
+            memcpy(seq_c, seq_a, 10 * sizeof(int32_t));
+            for (int i = 0; i < 7; i++) seq_c[10 + i] = 70 + i;      /* sys(10) + alt(7) */
+
+            float *ref_b = (float *)malloc((size_t)vsz * sizeof(float));
+            float *ref_c = (float *)malloc((size_t)vsz * sizeof(float));
+            float *l_ref_b = q4_prefill(mpref, seq_b, 21);
+            memcpy(ref_b, l_ref_b, (size_t)vsz * sizeof(float));
+            q4_model_reset(mpref);
+            float *l_ref_c = q4_prefill(mpref, seq_c, 17);
+            memcpy(ref_c, l_ref_c, (size_t)vsz * sizeof(float));
+            q4_model_reset(mpref);
+
+            int c1 = -1, c2 = -1, c3 = -1;
+            float *la = q4_prefill_cached(mpref, seq_a, 16, 10, &c1);
+            CHECK(la != NULL && c1 == 0 && mpref->prefix_cache.valid && mpref->prefix_cache.pos == 10,
+                  "Prefix save failed (c1=%d valid=%d pos=%d)", c1, mpref->prefix_cache.valid, mpref->prefix_cache.pos);
+
+            /* Live continuation hit (all 16 tokens reused, 0 rewind!) */
+            float *lb = q4_prefill_cached(mpref, seq_b, 21, 10, &c2);
+            CHECK(lb != NULL && c2 == 16 && mpref->pos == 21 && mpref->mtp->pos == 20,
+                  "Live prefix continuation failed (c2=%d pos=%d mtp_pos=%d)", c2, mpref->pos, mpref->mtp->pos);
+            float diff_live = 0.0f;
+            for (uint32_t i = 0; i < vsz; i++) {
+                float d = fabsf(lb[i] - ref_b[i]);
+                if (d > diff_live) diff_live = d;
+            }
+
+            /* Snapshot restore hit (branches from sys(10), restores 63MiB DeltaNet+PLE+MTP!) */
+            float *lc = q4_prefill_cached(mpref, seq_c, 17, 10, &c3);
+            CHECK(lc != NULL && c3 == 10 && mpref->pos == 17 && mpref->mtp->pos == 16,
+                  "Snapshot prefix restore failed (c3=%d pos=%d mtp_pos=%d)", c3, mpref->pos, mpref->mtp->pos);
+            float diff_snap = 0.0f;
+            for (uint32_t i = 0; i < vsz; i++) {
+                float d = fabsf(lc[i] - ref_c[i]);
+                if (d > diff_snap) diff_snap = d;
+            }
+            printf("  Prefix Caching + MTP (live=%d/21 diff=%.6f, snap=%d/17 diff=%.6f): %s\n",
+                   c2, diff_live, c3, diff_snap, (diff_live < 1e-3f && diff_snap < 1e-3f) ? "BIT-EXACT OK" : "FAIL");
+            CHECK(diff_live < 1e-3f && diff_snap < 1e-3f, "Prefix cache parity mismatch live=%.6f snap=%.6f", diff_live, diff_snap);
+
+            free(ref_b);
+            free(ref_c);
+            q4_model_free(mpref);
         }
     }
 

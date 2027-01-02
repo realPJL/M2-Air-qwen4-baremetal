@@ -9,16 +9,17 @@ extern "C" {
 #endif
 
 #define Q4BIN_MAGIC        0x4E423451U /* "Q4BN" little-endian */
-#define Q4BIN_VERSION      1U
+#define Q4BIN_VERSION      2U          /* v2: contiguous 16KB-page-aligned [gate|up|down] experts */
 #define Q4BIN_HEADER_SIZE  4096U
-#define Q4BIN_ALIGN        128U        /* Apple M2 cache line size */
+#define Q4BIN_ALIGN        128U        /* Apple Silicon cache line size */
+#define Q4BIN_PAGE_ALIGN   16384U      /* Apple Silicon 16 KB VM page size (page-isolated experts) */
 
 #define Q4ENG_MAGIC        0x47453451U /* "Q4EG" little-endian */
 #define Q4ENG_VERSION      1U
 #define Q4ENG_HEADER_SIZE  4096U
 
 #define Q4MTP_MAGIC        0x544D3451U /* "Q4MT" little-endian (same q4bin_header_t layout, tok_size=0) */
-#define Q4MTP_VERSION      1U
+#define Q4MTP_VERSION      2U          /* v2: contiguous 16KB-page-aligned [gate|up|down] experts */
 
 #define Q4_MAX_LAYERS      64
 #define Q4_MAX_PLE_NGRAM   8
@@ -123,10 +124,10 @@ typedef struct q4_tensor_entry {
     uint32_t dtype;
     uint32_t ndims;
     uint64_t dims[4];        /* GGML order: dims[0]=in_dim(K), dims[1]=out_dim(N), dims[2]=experts */
-    uint64_t offset;         /* Absolute byte offset in model.q4bin (128-byte aligned) */
-    uint64_t nbytes;         /* Total payload bytes (including expert slice alignment) */
-    uint64_t expert_stride;  /* For 3D expert tensors: 128-byte aligned bytes per expert; else 0 */
-    uint64_t reserved;
+    uint64_t offset;         /* Absolute byte offset in model.q4bin (128B / 16KB aligned) */
+    uint64_t nbytes;         /* Total payload bytes (v2 experts: gate holds full span, up/down=0) */
+    uint64_t expert_stride;  /* Stride between expert e and e+1 (v2: 16KB-aligned [gate|up|down]) */
+    uint64_t slice_bytes;    /* v2: 128B-aligned byte size of THIS sub-tensor per expert */
 } q4_tensor_entry_t;
 
 /* Tokenizer section binary header (at tok_offset in model.q4bin) */

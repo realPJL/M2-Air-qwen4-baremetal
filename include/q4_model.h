@@ -19,6 +19,7 @@ typedef struct {
     q4_dtype_t  dtype;
     uint64_t    dims[4];
     uint64_t    expert_stride;
+    uint64_t    slice_bytes;
     uint64_t    file_offset;
 } q4_tensor_t;
 
@@ -109,6 +110,19 @@ typedef struct {
     int    ple_conv_head;
 } q4_state_ckpt_t;
 
+/* Saved reusable prefix checkpoint (DeltaNet + PLE + MTP prev_h, ~63 MiB, lazily allocated) */
+typedef struct {
+    int             valid;
+    int             pos;          /* exact number of tokens in saved snapshot */
+    int32_t         prev_tok1;
+    int32_t         prev_tok2;
+    int32_t        *tokens;       /* [max_ctx] exact token IDs in snapshot */
+    q4_state_ckpt_t state;        /* DeltaNet + PLE recurrent state snapshot */
+    int             mtp_pos;
+    int             mtp_has_prev_h;
+    float          *mtp_prev_h;   /* [hc * H] */
+} q4_prefix_cache_t;
+
 /* Native blk.40 Multi-Token Prediction (MTP) drafter & speculative verifier state */
 typedef struct {
     int       fd;
@@ -159,6 +173,15 @@ typedef struct {
     int       eh_order;
     int       rope_offset;
 
+    /* Frequency-pruned + context-augmented draft lm_head (100% lossless!) */
+    int       draft_vocab_limit;    /* e.g. 65536 (0 or >= vocab_size = full scan) */
+    int       draft_vocab_active;   /* active scan limit for current prompt (auto-full for CJK/etc.) */
+    int32_t   extra_vocab_ids[256]; /* special tokens + prompt/context rare tokens >= limit */
+    int       n_extra_vocab;
+
+    /* Confidence-gated adaptive drafting (0 = fixed max_drafts, 1 = adaptive 1D<->3D) */
+    int       adaptive;
+
     /* Telemetry */
     uint64_t  proposed;
     uint64_t  accepted;
@@ -177,6 +200,7 @@ typedef struct {
     size_t       pinned_exp_bytes;
     int          pinned_exp_layers; /* full static layers (if all 256 fit) or dynamic slots/layer */
     int          exp_cache_slots;   /* dynamic slots per layer across all layers (0 = static/off) */
+    int          exp_cache_min_hits;/* frequency threshold before pinning an expert into RAM slot */
     uint64_t     exp_cache_hits;    /* telemetry: total routed expert lookups served from RAM cache */
     uint64_t     exp_cache_total;   /* telemetry: total routed expert lookups */
     int          pin_non_experts;
@@ -203,6 +227,8 @@ typedef struct {
     int pos;
     int32_t prev_tok1;
     int32_t prev_tok2;
+    int32_t *cached_toks;           /* [max_ctx] exact token IDs currently in live KV/DeltaNet state */
+    q4_prefix_cache_t prefix_cache; /* lazy 63 MiB snapshot for instant system/repo prefix reuse */
 
     /* Per-layer DeltaNet states (only allocated for recurrent layers) */
     float *ssm_state[Q4_MAX_LAYERS];    /* [n_v_heads * d * d] FP32 */
@@ -311,12 +337,21 @@ float      *q4_forward_token(q4_model_t *m, int32_t token_id, int compute_logits
 
 /* Prefill a sequence of n_tokens (uses batch-parallel Engram SSD fetch, only computes logits for last token) */
 float      *q4_prefill(q4_model_t *m, const int32_t *tokens, int n_tokens);
+float      *q4_prefill_ex(q4_model_t *m, const int32_t *tokens, int n_tokens, int compute_last_logits);
+
+/* Prefix Caching API (DeltaNet + PLE ~63 MiB snapshot + append-only KV prefix matching):
+ * Reuses live KV/DeltaNet state on multi-turn continuations (0 ms rewind) and restores
+ * saved system/repo prefix checkpoints (~2 ms parallel memcpy) across new chats! */
+int         q4_prefix_save(q4_model_t *m);
+void        q4_prefix_clear(q4_model_t *m);
+float      *q4_prefill_cached(q4_model_t *m, const int32_t *tokens, int n_tokens, int save_prefix_len, int *out_cached_tokens);
 
 /* Load optional native blk.40 MTP drafter (model.mtp) onto an already-loaded model.
  * max_drafts: 1..Q4_MTP_MAX_DRAFTS (allocates max_drafts rollback checkpoints).
  * Returns 0 on success, -1 on error. */
 int         q4_mtp_load(q4_model_t *m, const char *mtp_path, int max_drafts);
 void        q4_mtp_free(q4_model_t *m);
+void        q4_mtp_track_token(q4_model_t *m, int32_t tok);
 
 /* Run blk.40 MTP over B consecutive (h_in[b], tok_in[b]) pairs starting at m->mtp->pos.
  * Advances m->mtp->pos by B, stores last blk.40 res_hc into m->mtp->draft_h, and if

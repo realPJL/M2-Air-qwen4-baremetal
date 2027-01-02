@@ -1,6 +1,7 @@
 #include "q4_model.h"
 
 #include <mach/mach.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,7 +124,7 @@ static void usage(const char *prog) {
         "  --chat          Interactive multi-turn chat loop\n"
         "  --serve         Persistent JSON-lines stdio mode for Dashboard UI\n"
         "  -n <tokens>     Max tokens to generate (default: 512)\n"
-        "  --ctx <size>    Max KV cache context length (default: 4096)\n"
+        "  --ctx <size>    Max KV cache context length (default: 8192)\n"
         "  -t <threads>            Decode worker threads (default: 4 for Apple Silicon P-Cores)\n"
         "  --prefill-threads <n>   Batched prefill threads (default: 0 = auto hybrid P+E cores)\n"
         "  --temp <f>      Temperature (default: 0.7; 0 = greedy)\n"
@@ -136,7 +137,9 @@ static void usage(const char *prog) {
         "  --no-expert-prefetch    Disable post-router MADV_WILLNEED expert prefetching\n"
         "  --no-madv-random        Disable MADV_RANDOM on 3D routed-expert tensors\n"
         "  --mtp <model.mtp>       Enable native blk.40 Multi-Token Prediction speculative decoding\n"
-        "  --mtp-drafts <1|2|3>    Speculative draft tokens per verify cycle (default: 1)\n",
+        "  --mtp-drafts <1|2|3|auto> Speculative drafts per cycle (default: 1; 'auto' = confidence-gated 1D<->3D)\n"
+        "  --mtp-vocab <N>         Draft lm_head prefix scan limit (default: 98304; 0 = full vocab, 100%% lossless)\n"
+        "  --exp-min-hits <N>      Min expert hits before Fill-Once RAM admission (default: 3)\n",
         prog);
 }
 
@@ -238,16 +241,60 @@ static int mtp_spec_cycle(
     q_k[0] = q4_sample_dist(d1_logits, V, tmp_hist, tmp_len, sampler, q_ids[0], q_probs[0], 128, &draft_toks[0]);
     tmp_hist[tmp_len++] = draft_toks[0];
 
-    /* 2. Chained drafts 2..K_eff (stop early if previous draft is EOS/EOT) */
+    /* Helper: fast exact top-1 probability of chosen draft token (only expf within 10.0 of max -> <0.02 ms!) */
+    int adaptive = m->mtp->adaptive;
     int actual_K = 1;
-    for (int d = 1; d < K_eff; d++) {
-        if (draft_toks[d - 1] == eos || draft_toks[d - 1] == eot) break;
-        memcpy(st->chain_h, m->mtp->draft_h, hc_dim * sizeof(float));
-        float *dk_logits = q4_mtp_step(m, st->chain_h, draft_toks[d - 1], 1);
-        if (!dk_logits) break;
-        q_k[d] = q4_sample_dist(dk_logits, V, tmp_hist, tmp_len, sampler, q_ids[d], q_probs[d], 128, &draft_toks[d]);
-        tmp_hist[tmp_len++] = draft_toks[d];
-        actual_K++;
+    if (K_eff >= 2 && draft_toks[0] != eos && draft_toks[0] != eot) {
+        int do_chain = 1;
+        if (adaptive) {
+            float mx = d1_logits[draft_toks[0]];
+            int V_lim = (m->mtp->draft_vocab_active > 0 && m->mtp->draft_vocab_active < V) ? m->mtp->draft_vocab_active : V;
+            float sum = 0.0f;
+            float cut = mx - 10.0f;
+            for (int i = 0; i < V_lim; i++) {
+                float v = d1_logits[i];
+                if (v > cut) sum += expf(v - mx);
+            }
+            for (int e = 0; e < m->mtp->n_extra_vocab; e++) {
+                int32_t id = m->mtp->extra_vocab_ids[e];
+                if (id >= V_lim && id < V && d1_logits[id] > cut) sum += expf(d1_logits[id] - mx);
+            }
+            float p0 = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            do_chain = (p0 >= 0.92f);
+        }
+        /* 2. Chained drafts 2..K_eff (confidence-gated in adaptive mode, stop early on EOS) */
+        for (int d = 1; d < K_eff && do_chain; d++) {
+            if (draft_toks[d - 1] == eos || draft_toks[d - 1] == eot) break;
+            memcpy(st->chain_h, m->mtp->draft_h, hc_dim * sizeof(float));
+            float *dk_logits = q4_mtp_step(m, st->chain_h, draft_toks[d - 1], 1);
+            if (!dk_logits) break;
+            q_k[d] = q4_sample_dist(dk_logits, V, tmp_hist, tmp_len, sampler, q_ids[d], q_probs[d], 128, &draft_toks[d]);
+            if (adaptive) {
+                float mx = dk_logits[draft_toks[d]];
+                int V_lim = (m->mtp->draft_vocab_active > 0 && m->mtp->draft_vocab_active < V) ? m->mtp->draft_vocab_active : V;
+                float sum = 0.0f;
+                float cut = mx - 10.0f;
+                for (int i = 0; i < V_lim; i++) {
+                    float v = dk_logits[i];
+                    if (v > cut) sum += expf(v - mx);
+                }
+                for (int e = 0; e < m->mtp->n_extra_vocab; e++) {
+                    int32_t id = m->mtp->extra_vocab_ids[e];
+                    if (id >= V_lim && id < V && dk_logits[id] > cut) sum += expf(dk_logits[id] - mx);
+                }
+                float pd = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                if (pd < 0.84f) {
+                    /* Draft d+1 not confident enough to justify wider B=3/B=4 verify: drop it! */
+                    break;
+                }
+                tmp_hist[tmp_len++] = draft_toks[d];
+                actual_K++;
+                if (pd < 0.92f) break; /* Only chain Draft 3 (B=4) if Draft 2 is also >= 92% confident */
+            } else {
+                tmp_hist[tmp_len++] = draft_toks[d];
+                actual_K++;
+            }
+        }
     }
 
     /* 3. Batched trunk verification of [cur_tok, draft_0, ..., draft_{actual_K-1}] */
@@ -328,7 +375,9 @@ static int mtp_spec_cycle(
     }
 
     out_toks[(*out_n)++] = bonus_tok;
+    q4_mtp_track_token(m, bonus_tok);
     for (int j = 0; j < n_acc; j++) {
+        q4_mtp_track_token(m, draft_toks[j]);
         memcpy(st->sync_h + (size_t)j * hc_dim, m->mtp->verify_res_hc + (size_t)j * hc_dim, hc_dim * sizeof(float));
         st->sync_tok[j] = draft_toks[j];
     }
@@ -347,9 +396,15 @@ static void run_generation(
     int32_t *hist,
     int *hist_len,
     int hist_cap) {
-    int32_t prompt_ids[8192];
-    int n_prompt = q4_tok_encode(m->tok, formatted_prompt, prompt_ids, 8192);
+    int cap = m->max_ctx - m->pos;
+    if (cap <= 0) {
+        fprintf(stderr, "Error: context limit %d reached (use /compact or /reset).\n", m->max_ctx);
+        return;
+    }
+    int32_t *prompt_ids = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    int n_prompt = prompt_ids ? q4_tok_encode(m->tok, formatted_prompt, prompt_ids, cap) : 0;
     if (n_prompt <= 0) {
+        free(prompt_ids);
         fprintf(stderr, "Error: prompt encoded to 0 tokens.\n");
         return;
     }
@@ -371,6 +426,7 @@ static void run_generation(
     for (int i = 0; i < n_prompt && *hist_len < hist_cap; i++) {
         hist[(*hist_len)++] = prompt_ids[i];
     }
+    free(prompt_ids);
 
     double t_dec0 = now_sec();
     int generated = 0;
@@ -462,14 +518,14 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
            "\"experts_used\":%u,\"vocab\":%u,\"threads\":%d,\"prefill_threads\":%d,\"ctx\":%d,"
            "\"load_ms\":%.2f,\"rss_gib\":%.3f,\"pin_non_experts\":%d,"
            "\"pinned_gib\":%.3f,\"pinned_exp_gib\":%.3f,\"pinned_exp_layers\":%d,\"exp_cache_slots\":%d,"
-           "\"expert_prefetch\":%d,\"expert_madv_random\":%d,\"mtp_enabled\":%d,\"mtp_drafts\":%d}\n",
+           "\"expert_prefetch\":%d,\"expert_madv_random\":%d,\"mtp_enabled\":%d,\"mtp_drafts\":%d,\"mtp_adaptive\":%d}\n",
            m->hp.n_layers, m->hp.hidden_size, m->hp.hc_count,
            m->hp.n_experts, m->hp.n_experts_used, m->hp.vocab_size,
            n_threads, m->prefill_threads, max_ctx, load_ms, current_rss_gib(),
            m->pin_non_experts, (double)m->pinned_bytes / (1024.0 * 1024.0 * 1024.0),
            (double)m->pinned_exp_bytes / (1024.0 * 1024.0 * 1024.0), m->pinned_exp_layers, m->exp_cache_slots,
            m->expert_prefetch, m->expert_madv_random,
-           m->mtp ? 1 : 0, m->mtp ? m->mtp->max_drafts : 0);
+           m->mtp ? 1 : 0, m->mtp ? m->mtp->max_drafts : 0, m->mtp ? m->mtp->adaptive : 0);
     fflush(stdout);
 
     int32_t *hist = (int32_t *)malloc((size_t)max_ctx * sizeof(int32_t));
@@ -489,16 +545,74 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
             fflush(stdout);
             continue;
         }
-        if (strncmp(cmd_line, "GEN ", 4) == 0) {
+        if (strncmp(cmd_line, "SEED ", 5) == 0) {
+            int save_prefix = 1;
+            size_t payload_bytes = 0;
+            if (sscanf(cmd_line + 5, "%d %zu", &save_prefix, &payload_bytes) != 2) {
+                printf("{\"type\":\"error\",\"message\":\"invalid SEED command\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            char *payload = (char *)malloc(payload_bytes + 1);
+            if (!payload || fread(payload, 1, payload_bytes, stdin) != payload_bytes) {
+                free(payload);
+                printf("{\"type\":\"error\",\"message\":\"failed reading SEED payload\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            payload[payload_bytes] = '\0';
+
+            q4_model_reset(m);
+            hist_len = 0;
+            turn = 0; /* seeded payload ends with <|im_end|>\n, so next GEN starts cleanly with <|im_start|>user */
+
+            int32_t *seed_ids = (int32_t *)malloc((size_t)max_ctx * sizeof(int32_t));
+            int n_seed = seed_ids ? q4_tok_encode(m->tok, payload, seed_ids, max_ctx) : 0;
+            free(payload);
+
+            if (n_seed <= 0) {
+                free(seed_ids);
+                printf("{\"type\":\"error\",\"message\":\"SEED encoded to 0 tokens\"}\n");
+                fflush(stdout);
+                continue;
+            }
+
+            double t_s0 = now_sec();
+            q4_prefill_ex(m, seed_ids, n_seed, 0);
+            if (save_prefix) q4_prefix_save(m);
+            double t_s = (now_sec() - t_s0) * 1e3;
+
+            hist_len = (n_seed < max_ctx) ? n_seed : max_ctx;
+            memcpy(hist, seed_ids, (size_t)hist_len * sizeof(int32_t));
+            free(seed_ids);
+
+            printf("{\"type\":\"seed_ok\",\"prompt_tokens\":%d,\"prefill_ms\":%.2f,\"ctx_used\":%d,\"rss_gib\":%.3f}\n",
+                   n_seed, t_s, m->pos, current_rss_gib());
+            fflush(stdout);
+            continue;
+        }
+        if (strncmp(cmd_line, "GEN ", 4) == 0 || strncmp(cmd_line, "GENC ", 5) == 0) {
+            int is_cached_cmd = (strncmp(cmd_line, "GENC ", 5) == 0);
             int max_gen = 512, top_k = 20, no_think = 1, raw_mode = 0;
             float temp = 0.6f, top_p = 0.95f;
             unsigned long long seed = 42ULL;
+            size_t save_prefix_bytes = 0;
             size_t prompt_bytes = 0;
-            if (sscanf(cmd_line + 4, "%d %f %d %f %llu %d %d %zu",
-                       &max_gen, &temp, &top_k, &top_p, &seed, &no_think, &raw_mode, &prompt_bytes) != 8) {
-                printf("{\"type\":\"error\",\"message\":\"invalid GEN command\"}\n");
-                fflush(stdout);
-                continue;
+            if (is_cached_cmd) {
+                if (sscanf(cmd_line + 5, "%d %f %d %f %llu %zu %zu",
+                           &max_gen, &temp, &top_k, &top_p, &seed, &save_prefix_bytes, &prompt_bytes) != 7) {
+                    printf("{\"type\":\"error\",\"message\":\"invalid GENC command\"}\n");
+                    fflush(stdout);
+                    continue;
+                }
+                raw_mode = 1;
+            } else {
+                if (sscanf(cmd_line + 4, "%d %f %d %f %llu %d %d %zu",
+                           &max_gen, &temp, &top_k, &top_p, &seed, &no_think, &raw_mode, &prompt_bytes) != 8) {
+                    printf("{\"type\":\"error\",\"message\":\"invalid GEN command\"}\n");
+                    fflush(stdout);
+                    continue;
+                }
             }
             char *raw_prompt = (char *)malloc(prompt_bytes + 1);
             if (!raw_prompt || fread(raw_prompt, 1, prompt_bytes, stdin) != prompt_bytes) {
@@ -509,24 +623,42 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
             }
             raw_prompt[prompt_bytes] = '\0';
 
-            size_t fmt_cap = prompt_bytes + 256;
-            char *fmt = (char *)malloc(fmt_cap);
-            if (raw_mode) {
-                memcpy(fmt, raw_prompt, prompt_bytes + 1);
-            } else if (turn == 0) {
-                snprintf(fmt, fmt_cap,
-                         "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n%s",
-                         raw_prompt, no_think ? "<think>\n\n</think>\n\n" : "");
-            } else {
-                snprintf(fmt, fmt_cap,
-                         "<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n%s",
-                         raw_prompt, no_think ? "<think>\n\n</think>\n\n" : "");
-            }
-            free(raw_prompt);
-
             int32_t *prompt_ids = (int32_t *)malloc((size_t)max_ctx * sizeof(int32_t));
-            int n_prompt = q4_tok_encode(m->tok, fmt, prompt_ids, max_ctx - m->pos);
-            free(fmt);
+            int n_prompt = 0;
+            int save_prefix_len = 0;
+
+            if (is_cached_cmd) {
+                if (save_prefix_bytes > 0 && save_prefix_bytes < prompt_bytes) {
+                    char saved_ch = raw_prompt[save_prefix_bytes];
+                    raw_prompt[save_prefix_bytes] = '\0';
+                    save_prefix_len = q4_tok_encode(m->tok, raw_prompt, prompt_ids, max_ctx);
+                    raw_prompt[save_prefix_bytes] = saved_ch;
+                    int n_suf = (save_prefix_len < max_ctx)
+                        ? q4_tok_encode(m->tok, raw_prompt + save_prefix_bytes, prompt_ids + save_prefix_len, max_ctx - save_prefix_len)
+                        : 0;
+                    n_prompt = save_prefix_len + n_suf;
+                } else {
+                    n_prompt = q4_tok_encode(m->tok, raw_prompt, prompt_ids, max_ctx);
+                }
+                free(raw_prompt);
+            } else {
+                size_t fmt_cap = prompt_bytes + 256;
+                char *fmt = (char *)malloc(fmt_cap);
+                if (raw_mode) {
+                    memcpy(fmt, raw_prompt, prompt_bytes + 1);
+                } else if (turn == 0) {
+                    snprintf(fmt, fmt_cap,
+                             "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n%s",
+                             raw_prompt, no_think ? "<think>\n\n</think>\n\n" : "");
+                } else {
+                    snprintf(fmt, fmt_cap,
+                             "<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n%s",
+                             raw_prompt, no_think ? "<think>\n\n</think>\n\n" : "");
+                }
+                free(raw_prompt);
+                n_prompt = q4_tok_encode(m->tok, fmt, prompt_ids, max_ctx - m->pos);
+                free(fmt);
+            }
 
             if (n_prompt <= 0) {
                 free(prompt_ids);
@@ -548,22 +680,33 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
             printf("{\"type\":\"prefill_start\",\"prompt_tokens\":%d,\"ctx_used\":%d}\n", n_prompt, m->pos);
             fflush(stdout);
 
+            int cached_tokens = 0;
             double t_pf0 = now_sec();
-            float *logits = q4_prefill(m, prompt_ids, n_prompt);
+            float *logits = is_cached_cmd
+                ? q4_prefill_cached(m, prompt_ids, n_prompt, save_prefix_len, &cached_tokens)
+                : q4_prefill(m, prompt_ids, n_prompt);
             double t_pf = now_sec() - t_pf0;
             double eng_ms_after_pf = q4_engram_wait_ms(m->engram);
             uint64_t eng_rd_after_pf = q4_engram_reads_count(m->engram);
             proc_rusage_t ru_after_pf = process_rusage();
 
-            for (int i = 0; i < n_prompt && hist_len < max_ctx; i++) {
-                hist[hist_len++] = prompt_ids[i];
+            if (is_cached_cmd) {
+                hist_len = (n_prompt < max_ctx) ? n_prompt : max_ctx;
+                memcpy(hist, prompt_ids, (size_t)hist_len * sizeof(int32_t));
+            } else {
+                for (int i = 0; i < n_prompt && hist_len < max_ctx; i++) {
+                    hist[hist_len++] = prompt_ids[i];
+                }
             }
             free(prompt_ids);
 
-            printf("{\"type\":\"prefill_done\",\"prompt_tokens\":%d,\"prefill_ms\":%.2f,"
+            int new_pf_tokens = n_prompt - cached_tokens;
+            if (new_pf_tokens < 1) new_pf_tokens = 1;
+
+            printf("{\"type\":\"prefill_done\",\"prompt_tokens\":%d,\"cached_tokens\":%d,\"prefill_ms\":%.2f,"
                    "\"prefill_tps\":%.2f,\"engram_wait_ms\":%.2f,\"engram_reads\":%llu,"
                    "\"majflt\":%ld,\"rss_gib\":%.3f,\"ctx_used\":%d}\n",
-                   n_prompt, t_pf * 1e3, (t_pf > 0 ? n_prompt / t_pf : 0.0),
+                   n_prompt, cached_tokens, t_pf * 1e3, (t_pf > 0 ? new_pf_tokens / t_pf : 0.0),
                    eng_ms_after_pf - eng_ms_start,
                    (unsigned long long)(eng_rd_after_pf - eng_rd_start),
                    ru_after_pf.majflt - ru_start.majflt,
@@ -765,19 +908,19 @@ static void run_serve_loop(q4_model_t *m, double load_ms, int max_ctx, int n_thr
             double mtp_accept_pct = (mtp_prop_run > 0) ? (100.0 * (double)mtp_acc_run / (double)mtp_prop_run) : -1.0;
             if (t_first_tok < 0.0) t_first_tok = t_pf * 1e3;
 
-            printf("{\"type\":\"done\",\"stop_reason\":\"%s\",\"prompt_tokens\":%d,\"gen_tokens\":%d,"
+            printf("{\"type\":\"done\",\"stop_reason\":\"%s\",\"prompt_tokens\":%d,\"cached_tokens\":%d,\"gen_tokens\":%d,"
                    "\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,\"decode_ms\":%.2f,\"decode_tps\":%.2f,"
                    "\"ttft_ms\":%.2f,\"total_ms\":%.2f,\"engram_wait_ms\":%.2f,\"engram_reads\":%llu,"
                    "\"majflt\":%ld,\"minflt\":%ld,\"exp_cache_hit_pct\":%.1f,"
-                   "\"mtp_enabled\":%d,\"mtp_drafts\":%d,\"mtp_accepted\":%llu,\"mtp_proposed\":%llu,\"mtp_accept_pct\":%.1f,"
+                   "\"mtp_enabled\":%d,\"mtp_drafts\":%d,\"mtp_adaptive\":%d,\"mtp_accepted\":%llu,\"mtp_proposed\":%llu,\"mtp_accept_pct\":%.1f,"
                    "\"rss_gib\":%.3f,\"cpu_pct\":%.1f,\"ctx_used\":%d}\n",
-                   stop_reason, n_prompt, generated,
-                   t_pf * 1e3, (t_pf > 0 ? n_prompt / t_pf : 0.0),
+                   stop_reason, n_prompt, cached_tokens, generated,
+                   t_pf * 1e3, (t_pf > 0 ? new_pf_tokens / t_pf : 0.0),
                    t_dec * 1e3, (t_dec > 0 ? generated / t_dec : 0.0),
                    t_first_tok, total_wall * 1e3,
                    total_eng_ms, (unsigned long long)total_eng_rd,
                    total_majflt, total_minflt, ec_hit_pct,
-                   m->mtp ? 1 : 0, m->mtp ? m->mtp->max_drafts : 0,
+                   m->mtp ? 1 : 0, m->mtp ? m->mtp->max_drafts : 0, m->mtp ? m->mtp->adaptive : 0,
                    (unsigned long long)mtp_acc_run, (unsigned long long)mtp_prop_run, mtp_accept_pct,
                    current_rss_gib(), avg_cpu_pct, m->pos);
             fflush(stdout);
@@ -798,9 +941,12 @@ int main(int argc, char **argv) {
     int serve_mode = 0;
     int no_think   = 0;
     int max_gen    = 512;
-    int max_ctx    = 4096;
+    int max_ctx    = 8192;
     int n_threads  = 4;
     int mtp_drafts = 1;
+    int mtp_adaptive = 0;
+    int mtp_vocab  = -1;   /* -1 = model default (98304), 0 = full vocab */
+    int exp_min_hits = -1; /* -1 = model default (3) */
     q4_load_opts_t load_opts = q4_load_opts_default();
 
     q4_sampler_t sampler = {
@@ -832,7 +978,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-expert-prefetch"))      load_opts.expert_prefetch = 0;
         else if (!strcmp(argv[i], "--no-madv-random"))          load_opts.expert_madv_random = 0;
         else if (!strcmp(argv[i], "--mtp") && i + 1 < argc)     mtp_path = argv[++i];
-        else if (!strcmp(argv[i], "--mtp-drafts") && i + 1 < argc) mtp_drafts = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mtp-drafts") && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "auto")) { mtp_adaptive = 1; mtp_drafts = 3; }
+            else { mtp_adaptive = 0; mtp_drafts = atoi(v); }
+        }
+        else if (!strcmp(argv[i], "--mtp-vocab") && i + 1 < argc)  mtp_vocab = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--exp-min-hits") && i + 1 < argc) exp_min_hits = atoi(argv[++i]);
         else { usage(argv[0]); return 1; }
     }
 
@@ -852,11 +1004,17 @@ int main(int argc, char **argv) {
             load_opts.expert_prefetch, load_opts.expert_madv_random);
     q4_model_t *m = q4_model_load_ex(model_path, engram_path, max_ctx, n_threads, &load_opts);
     if (!m) return 1;
+    if (exp_min_hits >= 1) m->exp_cache_min_hits = exp_min_hits;
     if (mtp_path && mtp_path[0] != '\0') {
         if (q4_mtp_load(m, mtp_path, mtp_drafts) != 0) {
             fprintf(stderr, "Failed to load MTP drafter '%s'\n", mtp_path);
             q4_model_free(m);
             return 1;
+        }
+        m->mtp->adaptive = mtp_adaptive;
+        if (mtp_vocab >= 0) {
+            m->mtp->draft_vocab_limit  = (mtp_vocab == 0 || mtp_vocab > (int)m->hp.vocab_size) ? (int)m->hp.vocab_size : mtp_vocab;
+            m->mtp->draft_vocab_active = m->mtp->draft_vocab_limit;
         }
     }
     double load_ms = (now_sec() - t0) * 1e3;

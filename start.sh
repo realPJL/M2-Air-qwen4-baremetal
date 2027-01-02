@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
 echo "============================================================"
-echo "  qwen4-baremetal v1.3.0 — Bare-Metal C11 / ARM64 NEON"
+echo "  qwen4-baremetal v1.4.0 — Bare-Metal C11 / ARM64 NEON+I8MM"
 echo "============================================================"
 
 # 1. Verify platform & compiler
@@ -35,7 +35,7 @@ if [[ ! -f "weights/model.q4bin" || ! -f "weights/model.engram" ]]; then
     echo ""
     echo "[2/3] Packed weights not found in ./weights/"
     echo "      This will stream Qwen4-35B-A3B (UD-IQ2_XXS) directly from Hugging Face into:"
-    echo "        - weights/model.q4bin   (10.60 GiB, 128-byte aligned trunk)"
+    echo "        - weights/model.q4bin   (10.68 GiB, q4bin v2 16KB-aligned trunk)"
     echo "        - weights/model.engram  (10.73 GiB, SSD-streamed 20.5B Engram table)"
     echo "        - weights/model.mtp     (0.46 GiB, native blk.40 MTP speculative head)"
     echo "      Total disk space required: ~21.8 GiB (resumable if interrupted)."
@@ -49,10 +49,23 @@ if [[ ! -f "weights/model.q4bin" || ! -f "weights/model.engram" ]]; then
     fi
     python3 tools/pack_q4bin.py --with-mtp --out-dir weights
 else
+    # Auto-upgrade legacy q4bin v1 weights locally (~30s, zero network download)
+    NEEDS_V2="$(python3 -c 'import os, struct
+for p in ("weights/model.q4bin", "weights/model.mtp"):
+    if os.path.exists(p):
+        with open(p, "rb") as f:
+            _, ver = struct.unpack("<II", f.read(8))
+            if ver == 1:
+                print("1"); break
+' 2>/dev/null || true)"
+    if [[ "$NEEDS_V2" == "1" ]]; then
+        echo "[2/3] Detected legacy q4bin v1 weights — upgrading locally to v2 (contiguous 16KB-aligned experts, ~30s, no download)..."
+        python3 tools/pack_q4bin.py --upgrade-v2 --out-dir weights
+    fi
     if [[ -f "weights/model.mtp" ]]; then
-        echo "[2/3] Found weights/model.q4bin, weights/model.engram, and weights/model.mtp (MTP enabled)."
+        echo "[2/3] Found v2 weights/model.q4bin, weights/model.engram, and weights/model.mtp (MTP Auto 1D<->3D enabled)."
     else
-        echo "[2/3] Found weights/model.q4bin and weights/model.engram."
+        echo "[2/3] Found v2 weights/model.q4bin and weights/model.engram."
         echo "      Tip: enable native MTP speculative decoding (464 MiB) with:"
         echo "        python3 tools/pack_q4bin.py --only-mtp --out-dir weights"
     fi
@@ -96,5 +109,6 @@ if [[ "$HAS_PF_THREADS" -eq 0 ]]; then
 fi
 
 echo "[3/3] Starting Live Dashboard on http://127.0.0.1:8420 (decode=${P_CORES}P, prefill=${PF_THREADS}T P+E, RAM=${MEM_GB}GB, pin=${PIN_MODE})..."
+echo "      OpenAI-compatible API: http://127.0.0.1:8420/v1 (Prefix Caching + Auto-Compact ready)"
 echo "      Press Ctrl+C to stop."
-exec python3 dashboard/server.py --tag v1.3.0 --threads "$P_CORES" "${EXTRA_ARGS[@]}"
+exec python3 dashboard/server.py --tag v1.4.0 --threads "$P_CORES" "${EXTRA_ARGS[@]}"
