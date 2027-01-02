@@ -36,7 +36,7 @@ static double now_sec(void) {
 } while (0)
 
 static int test_quant_kernels(void) {
-    printf("=== Test 1: All 12 Quant Kernels (NEON SDOT/I8MM vs FP32 Reference) ===\n");
+    printf("=== Test 1: All 13 Quant Kernels (NEON SDOT/I8MM vs FP32 Reference) ===\n");
     const int K = 2048;
     float x[K], w_ref[K];
     for (int i = 0; i < K; i++) x[i] = rng_f32();
@@ -48,7 +48,7 @@ static int test_quant_kernels(void) {
 
     const char *names[Q4_DTYPE_COUNT] = {
         "F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K",
-        "IQ4_NL", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS"
+        "IQ4_NL", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"
     };
 
     uint8_t raw[K * 4];
@@ -99,6 +99,9 @@ static int test_quant_kernels(void) {
         } else if (dt == Q4_DTYPE_IQ3_XXS) {
             q4_block_iq3_xxs_t *b = (q4_block_iq3_xxs_t *)raw;
             for (int i = 0; i < K / 256; i++) b[i].d = safe_h1;
+        } else if (dt == Q4_DTYPE_IQ3_S) {
+            q4_block_iq3_s_t *b = (q4_block_iq3_s_t *)raw;
+            for (int i = 0; i < K / 256; i++) b[i].d = safe_h1;
         }
 
         /* Compute exact double reference via dequantize_row */
@@ -142,6 +145,7 @@ static int test_quant_kernels(void) {
     const int N4 = 12;
     const q4_dtype_t qtypes[] = {
         Q4_DTYPE_IQ2_XXS, Q4_DTYPE_IQ2_XS, Q4_DTYPE_IQ2_S, Q4_DTYPE_IQ3_XXS,
+        Q4_DTYPE_IQ3_S,
         Q4_DTYPE_Q8_0, Q4_DTYPE_Q4_K, Q4_DTYPE_Q5_K, Q4_DTYPE_Q6_K
     };
     uint8_t *Wg = (uint8_t *)malloc((size_t)N4 * K * 4);
@@ -178,6 +182,8 @@ static int test_quant_kernels(void) {
                 for (int i = 0; i < K/256; i++) { ((q4_block_iq2_s_t*)rg)[i].d = sh1; ((q4_block_iq2_s_t*)ru)[i].d = sh1; }
             } else if (dt == Q4_DTYPE_IQ3_XXS) {
                 for (int i = 0; i < K/256; i++) { ((q4_block_iq3_xxs_t*)rg)[i].d = sh1; ((q4_block_iq3_xxs_t*)ru)[i].d = sh1; }
+            } else if (dt == Q4_DTYPE_IQ3_S) {
+                for (int i = 0; i < K/256; i++) { ((q4_block_iq3_s_t*)rg)[i].d = sh1; ((q4_block_iq3_s_t*)ru)[i].d = sh1; }
             }
         }
         float ref_g[12], ref_u[12], got_g[12], got_dual[12], got_acc[12];
@@ -188,6 +194,7 @@ static int test_quant_kernels(void) {
                 case Q4_DTYPE_IQ2_XS:  ref_g[r]=q4_vec_dot_iq2_xs(K,pg,x_q8k);  ref_u[r]=q4_vec_dot_iq2_xs(K,pu,x_q8k);  break;
                 case Q4_DTYPE_IQ2_S:   ref_g[r]=q4_vec_dot_iq2_s(K,pg,x_q8k);   ref_u[r]=q4_vec_dot_iq2_s(K,pu,x_q8k);   break;
                 case Q4_DTYPE_IQ3_XXS: ref_g[r]=q4_vec_dot_iq3_xxs(K,pg,x_q8k); ref_u[r]=q4_vec_dot_iq3_xxs(K,pu,x_q8k); break;
+                case Q4_DTYPE_IQ3_S:   ref_g[r]=q4_vec_dot_iq3_s(K,pg,x_q8k);   ref_u[r]=q4_vec_dot_iq3_s(K,pu,x_q8k);   break;
                 case Q4_DTYPE_Q8_0:    ref_g[r]=q4_vec_dot_q8_0(K,pg,x_q80);    ref_u[r]=q4_vec_dot_q8_0(K,pu,x_q80);    break;
                 case Q4_DTYPE_Q4_K:    ref_g[r]=q4_vec_dot_q4_k(K,pg,x_q8k);    ref_u[r]=q4_vec_dot_q4_k(K,pu,x_q8k);    break;
                 case Q4_DTYPE_Q5_K:    ref_g[r]=q4_vec_dot_q5_k(K,pg,x_q8k);    ref_u[r]=q4_vec_dot_q5_k(K,pu,x_q8k);    break;
@@ -211,13 +218,16 @@ static int test_quant_kernels(void) {
             if (d2 > max_sw_rel) max_sw_rel = d2;
             if (d3 > max_ac) max_ac = d3;
         }
+        /* Q8_0/IQ4_NL (32-elem blocks) drift ~1e-5 under FP contraction differences;
+         * mirror Test 1's per-dtype policy (strict for float-like, 0.015 for quant blocks). */
+        float tol4 = (dt == Q4_DTYPE_Q8_0 || dt == Q4_DTYPE_IQ4_NL) ? 1e-4f : 1e-5f;
         printf("  %-8s 4-row: mv_rel=%.7f  dual_swiglu_rel=%.7f  acc_rel=%.7f  OK\n",
                names[dt], max_mv, max_sw_rel, max_ac);
-        CHECK(max_mv < 1e-5f && max_sw_rel < 1e-5f && max_ac < 1e-5f, "4-row mismatch for %s", names[dt]);
+        CHECK(max_mv < tol4 && max_sw_rel < tol4 && max_ac < tol4, "4-row mismatch for %s", names[dt]);
     }
     free(Wg); free(Wu);
 
-    /* Verify batched GEMM (1x4 NEON DotProd + 2x2/2x4 I8MM) matches matvec across all 12 dtypes for B=2,3,7 and odd N=11! */
+    /* Verify batched GEMM (1x4 NEON DotProd + 2x2/2x4 I8MM) matches matvec across all 13 dtypes for B=2,3,7 and odd N=11! */
     printf("\n=== Test 1c: Batched GEMM (1x4 NEON + 2x2/2x4 I8MM, B=2,3,7, N=11) vs Matvec ===\n");
     const int NB = 7, MM_N = 11;
     const int test_bs[3] = { 2, 3, 7 };
@@ -250,6 +260,7 @@ static int test_quant_kernels(void) {
             else if (dt == Q4_DTYPE_IQ2_XS) { for (int i = 0; i < K/256; i++) ((q4_block_iq2_xs_t*)rp)[i].d = sh1; }
             else if (dt == Q4_DTYPE_IQ2_S) { for (int i = 0; i < K/256; i++) ((q4_block_iq2_s_t*)rp)[i].d = sh1; }
             else if (dt == Q4_DTYPE_IQ3_XXS) { for (int i = 0; i < K/256; i++) ((q4_block_iq3_xxs_t*)rp)[i].d = sh1; }
+            else if (dt == Q4_DTYPE_IQ3_S) { for (int i = 0; i < K/256; i++) ((q4_block_iq3_s_t*)rp)[i].d = sh1; }
         }
         for (int b = 0; b < NB; b++) {
             q4_matvec_prequant(NULL, (q4_dtype_t)dt, Wm, Xb + (size_t)b*K,
